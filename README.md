@@ -17,9 +17,10 @@ On macOS, `bash macos/build-app.sh` produces `dist/Pyre.app`, `dist/Pyre-<versio
 ### Windows
 
 ```powershell
-cd "C:\Users\Alfredo67\Downloads\mc client"
-cargo build --release
+cd "%USERPROFILE%\Downloads\mc client"
+&& cargo build --release
 # -> target\release\pyre.exe (self-contained single file)
+
 ```
 
 Requirements:
