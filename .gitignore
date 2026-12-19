@@ -1,0 +1,6 @@
+/target/
+/dist/
+/Pyre.exe
+/*.log
+/Pyre-macos-source.zip
+/click/

@@ -1,0 +1,2129 @@
+use crate::app::{Profile, PyreApp, Tab};
+use crate::cinnabar;
+use crate::config::GcPreset;
+use crate::horizon;
+use crate::horizon_store;
+use crate::mods;
+use crate::theme;
+use eframe::egui::{
+    self, Align, Align2, Color32, FontId, Frame, Layout, Margin, Pos2, Rect, RichText, Rounding,
+    ScrollArea, Sense, Stroke, Ui, Vec2,
+};
+
+fn short_uuid(u: &str) -> String {
+    if u.len() >= 8 {
+        format!("{}...", &u[..8])
+    } else {
+        u.to_string()
+    }
+}
+
+fn gc_short(g: GcPreset) -> &'static str {
+    match g {
+        GcPreset::Aikar => "Aikar G1",
+        GcPreset::Zgc => "ZGC",
+        GcPreset::Tuned => "Tuned G1",
+        GcPreset::Off => "Default",
+    }
+}
+
+fn profile_gradient(p: Profile, app: &PyreApp) -> (Color32, Color32) {
+    match p {
+        Profile::Java => (Color32::from_rgb(116, 154, 255), Color32::from_rgb(62, 92, 232)),
+        Profile::Rust => (app.accent_hi(), app.accent_lo()),
+        Profile::Bedrock => (Color32::from_rgb(72, 214, 180), Color32::from_rgb(26, 140, 128)),
+        Profile::RustBedrock => (Color32::from_rgb(255, 118, 142), Color32::from_rgb(214, 52, 92)),
+    }
+}
+
+fn profile_monogram(p: Profile) -> &'static str {
+    match p {
+        Profile::Java => "J",
+        Profile::Rust => "R",
+        Profile::Bedrock => "B",
+        Profile::RustBedrock => "RB",
+    }
+}
+
+fn kind_label(kind: &str) -> &'static str {
+    match kind {
+        "mod" => "Mod",
+        "resourcepack" => "Resource pack",
+        "shader" => "Shader",
+        _ => "Project",
+    }
+}
+
+impl PyreApp {
+    fn hairline(&self, ui: &mut Ui) {
+        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().rect_filled(r, Rounding::same(0.0), self.stroke());
+    }
+
+    fn nav_pill(&self, ui: &mut Ui, label: &str, selected: bool) -> bool {
+        let acc = self.accent();
+        let dim = self.text_dim();
+        let text_col = self.text_col();
+        let nowrap = theme::semi(14.0);
+        let galley = ui.painter().layout_no_wrap(label.to_string(), nowrap.clone(), text_col);
+        let size = Vec2::new(galley.size().x + 28.0, 34.0);
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+        let hovered = resp.hovered();
+        let p = ui.painter();
+        if selected {
+            p.rect_filled(rect, Rounding::same(10.0), theme::with_alpha(acc, if self.cfg.dark { 42 } else { 30 }));
+            p.rect_stroke(rect.shrink(0.5), Rounding::same(10.0), Stroke::new(1.0_f32, theme::with_alpha(acc, 120)));
+        } else if hovered {
+            p.rect_filled(rect, Rounding::same(10.0), self.card_bg2());
+        }
+        let color = if selected { acc } else if hovered { text_col } else { dim };
+        let g = ui.painter().layout_no_wrap(label.to_string(), nowrap, color);
+        ui.painter().galley(rect.center() - g.size() * 0.5, g, color);
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        resp.clicked()
+    }
+
+    pub fn ui_top(&mut self, ctx: &egui::Context) {
+        let nav_bg = self.nav_bg();
+        let faint = self.text_faint();
+        let stroke = self.stroke();
+        let text = self.text_col();
+        let mut clicked: Option<Tab> = None;
+        let current = self.tab;
+        let online = self.session.user_type == "msa";
+        let session_label = if online {
+            format!("MS · {}", self.session.name)
+        } else {
+            format!("Offline · {}", self.session.name)
+        };
+        egui::TopBottomPanel::top("pyre_nav")
+            .frame(
+                Frame::none()
+                    .fill(nav_bg)
+                    .inner_margin(Margin::symmetric(20.0, 12.0)),
+            )
+            .show(ctx, |ui| {
+                let content_bottom = ui.max_rect().bottom();
+                ui.horizontal(|ui| {
+                    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                    theme::paint_texture(ui.painter(), icon_rect, &self.art.icon);
+                    ui.add_space(3.0);
+                    ui.label(RichText::new("PYRE").font(theme::bold(23.0)).color(text));
+                    ui.add_space(6.0);
+                    Frame::none()
+                        .fill(theme::with_alpha(self.accent(), 30))
+                        .stroke(Stroke::new(1.0_f32, theme::with_alpha(self.accent(), 110)))
+                        .rounding(Rounding::same(7.0))
+                        .inner_margin(Margin::symmetric(6.0, 2.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("RUST")
+                                    .font(theme::semi(9.5))
+                                    .color(self.accent()),
+                            );
+                        });
+                    ui.add_space(14.0);
+                    for t in Tab::ALL {
+                        if self.nav_pill(ui, t.title(), t == current) {
+                            clicked = Some(t);
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("Ad-free · zero telemetry")
+                                .font(theme::semi(11.0))
+                                .color(faint),
+                        );
+                        ui.add_space(6.0);
+                        Frame::none()
+                            .fill(self.card_bg2())
+                            .stroke(Stroke::new(1.0_f32, stroke))
+                            .rounding(Rounding::same(15.0))
+                            .inner_margin(Margin::symmetric(11.0, 5.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                                    ui.painter().circle_filled(
+                                        r.center(),
+                                        3.4,
+                                        if online { self.ok_col() } else { self.warn_col() },
+                                    );
+                                    ui.label(
+                                        RichText::new(&session_label)
+                                            .font(theme::semi(12.0))
+                                            .color(text),
+                                    );
+                                });
+                            });
+                    });
+                });
+                ui.painter().hline(
+                    ui.max_rect().x_range().expand(20.0),
+                    content_bottom + 12.0 - 0.5,
+                    Stroke::new(1.0_f32, stroke),
+                );
+            });
+        if let Some(t) = clicked {
+            self.on_tab_click(t, ctx);
+        }
+    }
+
+    pub fn ui_status_bar(&mut self, ctx: &egui::Context) {
+        let bg = self.nav_bg();
+        let dim = self.text_dim();
+        let faint = self.text_faint();
+        let acc = self.accent();
+        let stroke = self.stroke();
+        let busy = self.busy.clone();
+        let status = self.status.clone();
+        let progress = self.progress;
+        let overlay_open = self.overlay_open;
+        let rshift_hint = if overlay_open {
+            "Right Shift · close overlay"
+        } else {
+            "Right Shift · in-game overlay"
+        };
+        egui::TopBottomPanel::bottom("pyre_status")
+            .frame(
+                Frame::none()
+                    .fill(bg)
+                    .inner_margin(Margin::symmetric(20.0, 8.0)),
+            )
+            .show(ctx, |ui| {
+                let line_y = ui.max_rect().top() - 7.5;
+                ui.painter().hline(
+                    ui.max_rect().x_range().expand(20.0),
+                    line_y,
+                    Stroke::new(1.0_f32, stroke),
+                );
+                ui.horizontal(|ui| {
+                    if let Some(label) = &busy {
+                        ui.spinner();
+                        if let Some(p) = progress {
+                            ui.add(
+                                egui::ProgressBar::new(p)
+                                    .desired_width(130.0)
+                                    .desired_height(6.0)
+                                    .fill(acc),
+                            );
+                        }
+                        ui.label(
+                            RichText::new(format!("{label} · {status}"))
+                                .font(theme::semi(12.0))
+                                .color(dim),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(if status.is_empty() {
+                                "Ready."
+                            } else {
+                                status.as_str()
+                            })
+                            .font(theme::semi(12.0))
+                            .color(dim),
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(rshift_hint).font(theme::semi(11.5)).color(faint));
+                        if overlay_open {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("OVERLAY ON")
+                                    .font(theme::semi(10.5))
+                                    .color(acc),
+                            );
+                        }
+                    });
+                });
+            });
+    }
+
+    pub fn ui_center(&mut self, ctx: &egui::Context) {
+        let bg = self.bg();
+        let acc = self.accent();
+        let dark = self.cfg.dark;
+        egui::CentralPanel::default()
+            .frame(
+                Frame::none()
+                    .fill(bg)
+                    .inner_margin(Margin::symmetric(20.0, 16.0)),
+            )
+            .show(ctx, |ui| {
+                // Ambient accent wash in the top-right corner.
+                {
+                    let r = ui.max_rect();
+                    let p = ui.painter();
+                    p.circle_filled(
+                        Pos2::new(r.right() - 70.0, r.top() - 60.0),
+                        r.width() * 0.30,
+                        theme::with_alpha(acc, if dark { 16 } else { 10 }),
+                    );
+                    p.circle_filled(
+                        Pos2::new(r.right() - 110.0, r.top() - 40.0),
+                        r.width() * 0.15,
+                        theme::with_alpha(acc, if dark { 14 } else { 8 }),
+                    );
+                }
+                match self.tab {
+                    Tab::Play => self.play_tab(ui, ctx),
+                    Tab::Mods => self.content_tab(ui, ctx, "mod"),
+                    Tab::Packs => self.content_tab(ui, ctx, "resourcepack"),
+                    Tab::Shaders => self.content_tab(ui, ctx, "shader"),
+                    Tab::Settings => self.settings_tab(ui, ctx),
+                    Tab::Logs => self.logs_tab(ui),
+                }
+            });
+    }
+
+    // ----- Play tab --------------------------------------------------------
+
+    fn play_tab(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let faint = self.text_faint();
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.hero_banner(ui);
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("CHOOSE YOUR EDITION")
+                            .font(theme::semi(11.5))
+                            .color(faint),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("4 launch modes · one Rust binary")
+                                .font(theme::semi(11.5))
+                                .color(faint),
+                        );
+                    });
+                });
+                ui.add_space(2.0);
+
+                let mut picked: Option<Profile> = None;
+                let card_w = ((ui.available_width() - 36.0) / 4.0).max(150.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    for p in [Profile::Java, Profile::Rust, Profile::Bedrock, Profile::RustBedrock] {
+                        if self.edition_card(ui, p, self.profile == p, card_w).clicked() {
+                            picked = Some(p);
+                        }
+                    }
+                });
+                if let Some(p) = picked {
+                    self.profile = p;
+                    self.cfg.last_profile = p.key().to_string();
+                }
+                ui.add_space(10.0);
+
+                ui.horizontal_top(|ui| {
+                    let total = ui.available_width();
+                    let right_w = 348.0_f32.min(total * 0.38);
+                    let left_w = (total - right_w - 16.0).max(320.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(left_w);
+                        self.launch_card(ui, ctx);
+                    });
+                    ui.add_space(2.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(right_w);
+                        self.account_card(ui, ctx);
+                        ui.add_space(12.0);
+                        self.tips_card(ui);
+                    });
+                });
+                ui.add_space(10.0);
+            });
+    }
+
+    fn hero_banner(&mut self, ui: &mut Ui) {
+        let w = ui.available_width();
+        let h = 160.0_f32;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+        let radius = 20.0;
+        let p = ui.painter().clone();
+        theme::paint_cover_image(&p, rect, &self.art.hero, radius, self.bg());
+        p.rect_stroke(
+            rect.shrink(0.5),
+            Rounding::same(radius),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
+        );
+
+        let x = rect.left() + 36.0;
+        let top = rect.top();
+        let chip_y = top + 22.0;
+        theme::paint_pill(
+            &p,
+            Pos2::new(x, chip_y),
+            "RUST-POWERED LAUNCHER",
+            theme::semi(10.5),
+            Color32::from_rgb(255, 238, 224),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+            Some(Color32::from_rgba_unmultiplied(255, 255, 255, 38)),
+            Some(self.accent_hi()),
+        );
+        p.text(
+            Pos2::new(x - 2.0, chip_y + 28.0),
+            Align2::LEFT_TOP,
+            "Light it up.",
+            theme::bold(36.0),
+            Color32::WHITE,
+        );
+        p.text(
+            Pos2::new(x, chip_y + 74.0),
+            Align2::LEFT_TOP,
+            "Java, Bedrock, Horizon (Java in Rust) and Cinnabar (Bedrock in Rust). Zero ads, zero telemetry.",
+            theme::semi(14.0),
+            Color32::from_rgba_unmultiplied(230, 226, 240, 235),
+        );
+
+        let mut cx = x;
+        let cy = chip_y + 102.0;
+        let chip_font = theme::semi(11.5);
+        let version_chip = if self.cfg.selected_version.is_empty() {
+            "Minecraft · loading versions".to_string()
+        } else {
+            format!("Minecraft {}", self.cfg.selected_version)
+        };
+        let chips: [(String, Option<Color32>); 3] = [
+            (format!("{} selected", self.profile.label()), Some(self.accent_hi())),
+            (version_chip, None),
+            (if self.cfg.dark { "Dark theme".into() } else { "Light theme".into() }, None),
+        ];
+        for (label, dot) in chips {
+            let pw = theme::paint_pill(
+                &p,
+                Pos2::new(cx, cy),
+                &label,
+                chip_font.clone(),
+                Color32::from_rgb(242, 239, 248),
+                Color32::from_rgba_unmultiplied(18, 14, 26, 155),
+                Some(Color32::from_rgba_unmultiplied(255, 255, 255, 32)),
+                dot,
+            );
+            cx += pw + 8.0;
+        }
+    }
+
+    fn edition_card(&self, ui: &mut Ui, p: Profile, selected: bool, width: f32) -> egui::Response {
+        let acc = self.accent();
+        let dark = self.cfg.dark;
+        let h = 104.0;
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), Sense::click());
+        let hovered = resp.hovered();
+        let r = Rounding::same(16.0);
+        let painter = ui.painter();
+        if selected {
+            let top = theme::mix(self.card_bg(), acc, if dark { 0.20 } else { 0.11 });
+            let bot = theme::mix(self.card_bg(), acc, if dark { 0.07 } else { 0.04 });
+            theme::paint_gradient_rounded(painter, rect, 16.0, top, bot);
+            painter.rect_stroke(rect.shrink(0.75), r, Stroke::new(1.6_f32, acc));
+        } else {
+            let fill = if hovered { self.card_bg2() } else { self.card_bg() };
+            painter.rect_filled(rect, r, fill);
+            painter.rect_stroke(
+                rect.shrink(0.5),
+                r,
+                Stroke::new(
+                    1.0_f32,
+                    if hovered { theme::with_alpha(acc, 130) } else { self.stroke() },
+                ),
+            );
+        }
+        let (g1, g2) = profile_gradient(p, self);
+        let tile = Rect::from_min_size(Pos2::new(rect.left() + 14.0, rect.top() + 12.0), Vec2::splat(38.0));
+        theme::paint_gradient_rounded(painter, tile, 11.0, g1, g2);
+        let mono = profile_monogram(p);
+        painter.text(
+            tile.center(),
+            Align2::CENTER_CENTER,
+            mono,
+            theme::bold(if mono.len() > 1 { 13.0 } else { 16.0 }),
+            Color32::WHITE,
+        );
+        let tx = tile.right() + 11.0;
+        painter.text(
+            Pos2::new(tx, tile.top() + 1.0),
+            Align2::LEFT_TOP,
+            p.label(),
+            theme::semi(15.0),
+            self.text_col(),
+        );
+        let badge = match p {
+            Profile::Java => "VANILLA + FABRIC",
+            Profile::Bedrock => "OFFICIAL APP",
+            Profile::Rust => "HORIZON · RUST",
+            Profile::RustBedrock => "CINNABAR · RUST",
+        };
+        painter.text(
+            Pos2::new(tx, tile.top() + 21.0),
+            Align2::LEFT_TOP,
+            badge,
+            theme::semi(9.5),
+            if p.is_rust() { acc } else { self.text_faint() },
+        );
+        let galley = painter.layout(
+            p.sub().to_string(),
+            FontId::proportional(11.5),
+            self.text_dim(),
+            (width - 28.0).max(80.0),
+        );
+        painter.galley(Pos2::new(rect.left() + 14.0, rect.top() + 55.0), galley, self.text_dim());
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        resp
+    }
+
+    fn chip(&self, ui: &mut Ui, label: &str, value: &str) {
+        Frame::none()
+            .fill(self.card_bg2())
+            .stroke(Stroke::new(1.0_f32, self.stroke()))
+            .rounding(Rounding::same(10.0))
+            .inner_margin(Margin::symmetric(10.0, 6.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        RichText::new(label)
+                            .font(theme::semi(9.5))
+                            .color(self.text_faint()),
+                    );
+                    ui.label(
+                        RichText::new(value)
+                            .font(theme::semi(12.5))
+                            .color(self.text_col()),
+                    );
+                });
+            });
+    }
+
+    /// Build picker shown on the Play tab for Rust Edition (Horizon): latest nightly,
+    /// installed builds kept on disk, and tagged releases from GitHub.
+    fn horizon_build_combo(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let faint = self.text_faint();
+        let acc = self.accent();
+        let current =
+            horizon::pinned_version(&self.cfg.horizon_version).unwrap_or("").to_string();
+        let selected_text = if current.is_empty() {
+            "Latest nightly".to_string()
+        } else {
+            current
+        };
+        let installed = self.horizon_installed.clone();
+        let releases: Vec<(String, String)> = self
+            .horizon_releases
+            .iter()
+            .filter(|a| !installed.iter().any(|v| v == &a.tag))
+            .map(|a| (a.tag.clone(), a.date().to_string()))
+            .collect();
+        let loaded = self.horizon_releases_loaded;
+        let mut want_refresh = false;
+        egui::ComboBox::from_id_salt("pyre_horizon_combo")
+            .selected_text(selected_text)
+            .width(210.0)
+            .height(380.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut self.cfg.horizon_version,
+                    String::new(),
+                    "Latest nightly (auto-update)",
+                );
+                if !installed.is_empty() {
+                    ui.separator();
+                    ui.label(
+                        RichText::new("INSTALLED BUILDS")
+                            .font(theme::semi(9.5))
+                            .color(faint),
+                    );
+                    for v in &installed {
+                        let label = format!("{v}  · installed");
+                        ui.selectable_value(&mut self.cfg.horizon_version, v.clone(), label);
+                    }
+                }
+                if !releases.is_empty() {
+                    ui.separator();
+                    ui.label(
+                        RichText::new("RELEASES")
+                            .font(theme::semi(9.5))
+                            .color(faint),
+                    );
+                    for (tag, date) in &releases {
+                        let label = if date.is_empty() {
+                            tag.clone()
+                        } else {
+                            format!("{tag}  · {date}")
+                        };
+                        ui.selectable_value(&mut self.cfg.horizon_version, tag.clone(), label);
+                    }
+                } else if !loaded {
+                    ui.separator();
+                    ui.label(RichText::new("Loading releases...").size(11.5).color(faint));
+                }
+                ui.separator();
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Refresh release list").size(11.5).color(acc),
+                        )
+                        .frame(false),
+                    )
+                    .clicked()
+                {
+                    want_refresh = true;
+                }
+            });
+        if want_refresh {
+            self.refresh_horizon_releases(ctx);
+        }
+    }
+
+    fn launch_card(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let acc = self.accent();
+        let dim = self.text_dim();
+        let faint = self.text_faint();
+        let text = self.text_col();
+        let profile = self.profile;
+        let busy = self.busy.is_some();
+        let show_snapshots = self.cfg.show_snapshots;
+        let version_options: Vec<String> = self
+            .versions
+            .iter()
+            .filter(|(_, k)| k == "release" || show_snapshots)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mod_count = self.installed("mod").len();
+        let pack_count = self.installed("resourcepack").len();
+        let shader_count = self.installed("shader").len();
+
+        Frame::none()
+            .fill(self.card_bg())
+            .stroke(Stroke::new(1.0_f32, self.stroke()))
+            .rounding(Rounding::same(18.0))
+            .inner_margin(Margin::same(18.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("LAUNCH").font(theme::semi(11.0)).color(acc));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if profile.is_rust() {
+                            let engine = match profile {
+                                Profile::Rust => "HORIZON · RUST",
+                                _ => "CINNABAR · RUST",
+                            };
+                            Frame::none()
+                                .fill(theme::with_alpha(acc, 30))
+                                .stroke(Stroke::new(1.0_f32, theme::with_alpha(acc, 110)))
+                                .rounding(Rounding::same(9.0))
+                                .inner_margin(Margin::symmetric(8.0, 3.0))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(engine)
+                                            .font(theme::semi(10.0))
+                                            .color(acc),
+                                    );
+                                });
+                            ui.add_space(4.0);
+                            if profile == Profile::Rust {
+                                self.horizon_build_combo(ui, ctx);
+                            }
+                        }
+                        if !profile.is_rust()
+                            && self.versions_loaded
+                            && !version_options.is_empty()
+                        {
+                            let current = if self.cfg.selected_version.is_empty() {
+                                "Pick a version".to_string()
+                            } else {
+                                self.cfg.selected_version.clone()
+                            };
+                            egui::ComboBox::from_id_salt("pyre_version_combo")
+                                .selected_text(current)
+                                .width(118.0)
+                                .height(320.0)
+                                .show_ui(ui, |ui| {
+                                    for id in &version_options {
+                                        ui.selectable_value(
+                                            &mut self.cfg.selected_version,
+                                            id.clone(),
+                                            id,
+                                        );
+                                    }
+                                });
+                        }
+                    });
+                });
+                ui.label(RichText::new(profile.label()).font(theme::bold(25.0)).color(text));
+                ui.add(
+                    egui::Label::new(RichText::new(profile.sub()).size(13.0).color(dim)).wrap(),
+                );
+                ui.add_space(10.0);
+                let btn_text = if busy {
+                    "WORKING...".to_string()
+                } else {
+                    format!("LAUNCH {}", profile.label().to_uppercase())
+                };
+                let st = theme::ButtonStyle {
+                    top: self.accent_hi(),
+                    bottom: acc,
+                    text: theme::text_on(acc),
+                    radius: 14.0,
+                    height: 52.0,
+                    width: 0.0,
+                    glow: true,
+                };
+                if theme::gradient_button(ui, &btn_text, !busy, &st, self.card_bg2(), faint).clicked() {
+                    self.on_launch(ctx);
+                }
+
+                ui.add_space(8.0);
+                if busy {
+                    if let Some(pg) = self.progress {
+                        ui.add(
+                            egui::ProgressBar::new(pg)
+                                .animate(true)
+                                .desired_height(6.0)
+                                .fill(acc),
+                        );
+                    }
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(&self.status).size(12.0).color(dim));
+                } else if !self.status.is_empty() {
+                    ui.label(RichText::new(&self.status).size(12.0).color(dim));
+                }
+
+                ui.add_space(8.0);
+                self.hairline(ui);
+                ui.add_space(8.0);
+
+                if profile.is_rust() {
+                    // Rust editions bring their own build: Horizon's picked version, or the Cinnabar channel.
+                    let (tag, value) = if profile == Profile::Rust {
+                        let value = match horizon::pinned_version(&self.cfg.horizon_version) {
+                            None => "Latest nightly · Minecraft Java 26.3".to_string(),
+                            Some(v)
+                                if self.horizon_installed.iter().any(|i| i == v) =>
+                            {
+                                format!("{v} · pinned, installed · Minecraft Java 26.3")
+                            }
+                            Some(v) => {
+                                format!("{v} · pinned, downloads on launch · Minecraft Java 26.3")
+                            }
+                        };
+                        ("HORIZON BUILD", value)
+                    } else {
+                        (
+                            "CINNABAR CHANNEL",
+                            if self.cfg.cinnabar_channel.eq_ignore_ascii_case("nightly") {
+                                "Nightly".to_string()
+                            } else {
+                                "Beta (latest release)".to_string()
+                            },
+                        )
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(tag).font(theme::semi(10.0)).color(faint));
+                        ui.label(RichText::new(value).font(theme::semi(12.0)).color(text));
+                    });
+                } else if self.versions_loaded && !version_options.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Version").font(theme::semi(12.0)).color(faint));
+                        ui.label(
+                            RichText::new(if self.cfg.selected_version.is_empty() {
+                                "not picked".to_string()
+                            } else {
+                                self.cfg.selected_version.clone()
+                            })
+                            .font(theme::semi(12.0))
+                            .color(text),
+                        );
+                        ui.checkbox(
+                            &mut self.cfg.show_snapshots,
+                            RichText::new("include snapshots").size(12.0),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let (java_txt, jc) = if !self.cfg.java_path.trim().is_empty() {
+                                ("Custom Java".to_string(), self.ok_col())
+                            } else if let Some((_, m)) = &self.java_best {
+                                (format!("Java {m} ready"), self.ok_col())
+                            } else {
+                                ("Scanning Java...".to_string(), self.warn_col())
+                            };
+                            ui.label(RichText::new(java_txt).font(theme::semi(12.0)).color(dim));
+                            let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 3.2, jc);
+                        });
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Loading Mojang versions...").size(12.5).color(dim));
+                    });
+                }
+
+                ui.add_space(2.0);
+                let loader_line = match profile {
+                    Profile::Java => format!(
+                        "Loader: {}{}",
+                        self.cfg.loader.label(),
+                        if self.cfg.loader == crate::config::Loader::Fabric {
+                            " · mods are filtered to Fabric builds"
+                        } else {
+                            " · mods need Fabric; switch in Settings"
+                        }
+                    ),
+                    Profile::Rust => match horizon::pinned_version(&self.cfg.horizon_version) {
+                        Some(v) if self.horizon_installed.iter().any(|i| i == v) => format!(
+                            "Horizon {v} selected · installed · Minecraft Java 26.3 rewritten in Rust · runs without Java. Sign in with Microsoft for online servers; offline works too."
+                        ),
+                        Some(v) => format!(
+                            "Horizon {v} selected · Pyre downloads and verifies this build when you launch, prepares its resources, then runs it without Java."
+                        ),
+                        None => match self.horizon_installed.first() {
+                            Some(v) => format!(
+                                "Latest nightly (installed: Horizon {v}) · Minecraft Java 26.3 rewritten in Rust · runs without Java. Sign in with Microsoft for online servers; offline works too."
+                            ),
+                            None => "Horizon: Minecraft Java 26.3 rewritten in Rust. Pyre downloads and verifies the latest nightly build, prepares its resources, then launches it without Java.".to_string(),
+                        },
+                    },
+                    Profile::Bedrock => {
+                        if cfg!(target_os = "macos") {
+                            "Microsoft Store Bedrock is Windows-only. Use Rust Bedrock (Cinnabar) on macOS.".to_string()
+                        } else {
+                            match self.bedrock_installed {
+                                Some(true) => "Microsoft Store Bedrock detected on this PC.".to_string(),
+                                Some(false) => "Bedrock was not detected. Install it from the Microsoft Store.".to_string(),
+                                None => "Checking for Microsoft Store Bedrock...".to_string(),
+                            }
+                        }
+                    }
+                    Profile::RustBedrock => match &self.cinnabar_version {
+                        Some(v) => format!(
+                            "Cinnabar {v} installed · Minecraft Bedrock rebuilt in Rust · Microsoft sign-in happens inside the game."
+                        ),
+                        None => if cfg!(target_os = "macos") {
+                            "Cinnabar: Minecraft Bedrock rebuilt in Rust. Pyre downloads the official DMG from GitHub (Apple silicon or Intel), installs Cinnabar.app into ~/Applications, then launches it.".to_string()
+                        } else {
+                            "Cinnabar: Minecraft Bedrock rebuilt in Rust. Pyre installs the official MSI from GitHub (Program Files or LocalAppData\\Programs), then launches it.".to_string()
+                        },
+                    },
+                };
+                ui.add(egui::Label::new(RichText::new(loader_line).size(12.5).color(dim)).wrap());
+
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                    if profile == Profile::Rust {
+                        self.chip(ui, "ENGINE", "Horizon");
+                        self.chip(ui, "MINECRAFT", "Java 26.3");
+                        self.chip(ui, "RUNTIME", "Native Rust");
+                        self.chip(ui, "JAVA AT PLAY", "None");
+                    } else if profile == Profile::RustBedrock {
+                        self.chip(ui, "ENGINE", "Cinnabar");
+                        self.chip(ui, "MINECRAFT", "Bedrock");
+                        self.chip(ui, "RUNTIME", "Native Rust");
+                        self.chip(
+                            ui,
+                            "CHANNEL",
+                            if self.cfg.cinnabar_channel.eq_ignore_ascii_case("nightly") {
+                                "Nightly"
+                            } else {
+                                "Beta"
+                            },
+                        );
+                    } else {
+                        self.chip(ui, "HEAP", &format!("{} MB", self.cfg.ram_mb));
+                        self.chip(ui, "GC", gc_short(self.cfg.gc));
+                        self.chip(ui, "RENDER", &format!("{} chunks", self.cfg.render_distance));
+                        self.chip(
+                            ui,
+                            "FPS CAP",
+                            &if self.cfg.max_fps == 0 {
+                                "Unlimited".to_string()
+                            } else {
+                                self.cfg.max_fps.to_string()
+                            },
+                        );
+                        if profile.is_java() {
+                            self.chip(ui, "MODS", &mod_count.to_string());
+                            self.chip(ui, "PACKS", &pack_count.to_string());
+                            self.chip(ui, "SHADERS", &shader_count.to_string());
+                        }
+                    }
+                });
+
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(egui::Button::new(
+                            RichText::new("Open game folder").font(theme::semi(12.5)),
+                        ))
+                        .clicked()
+                    {
+                        let dir = match self.profile {
+                            Profile::Rust => self.paths.horizon_home(),
+                            Profile::RustBedrock => cinnabar::data_dir()
+                                .unwrap_or_else(|| self.paths.root.clone()),
+                            _ => self.paths.instance(self.profile.instance()),
+                        };
+                        self.open_folder(&dir);
+                    }
+                    if profile.is_java()
+                        && ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(
+                                    RichText::new("Install FPS Pack").font(theme::semi(12.5)),
+                                ),
+                            )
+                            .on_hover_text(
+                                "Downloads Sodium, Lithium, FerriteCore, ImmediatelyFast, EntityCulling, Krypton, Dynamic FPS and Fabric API from Modrinth into the Java instance mods folder.",
+                            )
+                            .clicked()
+                    {
+                        self.install_fps_pack_action(ctx);
+                    }
+                });
+            });
+    }
+
+    fn account_card(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let acc = self.accent();
+        let dim = self.text_dim();
+        let faint = self.text_faint();
+        let text = self.text_col();
+        Frame::none()
+            .fill(self.card_bg())
+            .stroke(Stroke::new(1.0_f32, self.stroke()))
+            .rounding(Rounding::same(18.0))
+            .inner_margin(Margin::same(18.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("ACCOUNT").font(theme::semi(11.0)).color(acc));
+                ui.add_space(8.0);
+                let online = self.session.user_type == "msa";
+                let initial = self
+                    .session
+                    .name
+                    .chars()
+                    .next()
+                    .map(|c| c.to_uppercase().to_string())
+                    .unwrap_or_else(|| "?".into());
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
+                    let p = ui.painter();
+                    theme::paint_gradient_rounded(p, rect, 13.0, self.accent_hi(), acc);
+                    p.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        &initial,
+                        theme::bold(19.0),
+                        theme::text_on(acc),
+                    );
+                    ui.add_space(2.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&self.session.name).font(theme::semi(16.5)).color(text));
+                        let subtitle = if online {
+                            format!("Microsoft account · {}", short_uuid(&self.session.uuid))
+                        } else {
+                            "Offline account · singleplayer & LAN".to_string()
+                        };
+                        ui.label(RichText::new(subtitle).size(11.5).color(dim));
+                    });
+                });
+                ui.add_space(10.0);
+                if online {
+                    if ui
+                        .button(RichText::new("Sign out").font(theme::semi(12.5)))
+                        .clicked()
+                    {
+                        self.sign_out();
+                    }
+                } else {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.cfg.player_name)
+                            .hint_text("Username (3-16 chars)")
+                            .desired_width(f32::INFINITY)
+                            .margin(Margin::symmetric(10.0, 8.0)),
+                    );
+                    ui.add_space(8.0);
+                    if self.auth_polling {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Waiting for Microsoft sign-in...")
+                                    .size(12.5)
+                                    .color(dim),
+                            );
+                        });
+                    } else {
+                        let st = theme::ButtonStyle {
+                            top: self.accent_hi(),
+                            bottom: acc,
+                            text: theme::text_on(acc),
+                            radius: 11.0,
+                            height: 40.0,
+                            width: 0.0,
+                            glow: false,
+                        };
+                        if theme::gradient_button(ui, "Sign in with Microsoft", true, &st, self.card_bg2(), dim)
+                            .clicked()
+                        {
+                            self.begin_ms_login(ctx);
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Unlocks online servers in Java Edition and Horizon, and lets Pyre fetch Minecraft 26.3 for Horizon. The offline name is for singleplayer and LAN.")
+                                .size(11.5)
+                                .color(faint),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
+    }
+
+    fn tips_card(&mut self, ui: &mut Ui) {
+        let acc = self.accent();
+        let dim = self.text_dim();
+        let text = self.text_col();
+        Frame::none()
+            .fill(self.card_bg())
+            .stroke(Stroke::new(1.0_f32, self.stroke()))
+            .rounding(Rounding::same(18.0))
+            .inner_margin(Margin::same(18.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("IN-GAME OVERLAY").font(theme::semi(11.0)).color(acc));
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                    Frame::none()
+                        .fill(self.card_bg2())
+                        .stroke(Stroke::new(1.0_f32, self.stroke()))
+                        .rounding(Rounding::same(7.0))
+                        .inner_margin(Margin::symmetric(8.0, 4.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Right Shift")
+                                    .font(FontId::monospace(12.0))
+                                    .color(text),
+                            );
+                        });
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("opens a floating, always-on-top overlay above windowed or borderless Minecraft — tune RAM, GC, render distance and FPS without alt-tabbing.")
+                                .size(12.5)
+                                .color(dim),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.add_space(10.0);
+                self.hairline(ui);
+                ui.add_space(8.0);
+                ui.label(RichText::new("TWO RUST EDITIONS, BUILT IN").font(theme::semi(11.0)).color(acc));
+                ui.add_space(4.0);
+                for line in [
+                    "Rust Edition runs Horizon: Minecraft Java 26.3 rewritten in Rust",
+                    "No Java at runtime — Pyre downloads, verifies and prepares it for you",
+                    "Uses your Minecraft 26.3 files, or Microsoft sign-in to fetch them",
+                    "Rust Bedrock runs Cinnabar: a Bedrock client written in Rust",
+                    "Cinnabar installs from its official GitHub release; sign-in happens in-game",
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                        ui.painter().circle_filled(r.center(), 2.6, acc);
+                        ui.add(egui::Label::new(RichText::new(line).size(12.5).color(dim)).wrap());
+                    });
+                }
+            });
+    }
+
+    // ----- Mods / Packs / Shaders tab ---------------------------------------
+
+    /// Banner on the Mods tab showing what a "Port to Horizon" run carried,
+    /// skipped, installed, or found in the Horizon registry instead.
+    fn port_outcome_ui(&mut self, ui: &mut Ui) {
+        let Some(outcome) = self.port_outcome.clone() else {
+            return;
+        };
+        let text = self.text_col();
+        let dim = self.text_dim();
+        let faint = self.text_faint();
+        let err = self.err_col();
+        let ok = self.ok_col();
+        let warn = self.warn_col();
+        let acc = self.accent();
+        let card_bg = self.card_bg();
+        let stroke = self.stroke();
+        let (badge_col, badge_label) = match (&outcome.report, &outcome.error) {
+            (Some(r), _) if r.installed => (ok, "PORTED TO HORIZON"),
+            (_, Some(_)) => (err, "PORT FAILED"),
+            (Some(_), _) => (warn, "NOT INSTALLED — DOESN'T RUN ON HORIZON"),
+            _ => (warn, "PORT RESULT"),
+        };
+        let mut dismiss = false;
+        ui.add_space(8.0);
+        Frame::none()
+            .fill(card_bg)
+            .stroke(Stroke::new(1.0_f32, stroke))
+            .rounding(Rounding::same(16.0))
+            .inner_margin(Margin::same(14.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(badge_label)
+                            .font(theme::semi(11.0))
+                            .color(badge_col),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new(RichText::new("Dismiss").size(11.5)))
+                            .clicked()
+                        {
+                            dismiss = true;
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!("{} {}", outcome.title, outcome.version_name))
+                        .font(theme::semi(14.5))
+                        .color(text),
+                );
+                if let Some(r) = &outcome.report {
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "Verdict: {} — {}",
+                                r.verdict.label(),
+                                r.summary
+                            ))
+                            .size(12.5)
+                            .color(dim),
+                        )
+                        .wrap(),
+                    );
+                    let mut meta: Vec<String> = Vec::new();
+                    if !r.loader.is_empty() {
+                        meta.push(format!("{} mod", r.loader));
+                    }
+                    if !r.license.is_empty() {
+                        meta.push(format!("license {}", r.license));
+                    }
+                    meta.push(format!(
+                        "{} Java class{}",
+                        r.classes,
+                        if r.classes == 1 { "" } else { "es" }
+                    ));
+                    if r.mixins > 0 {
+                        meta.push(format!(
+                            "{} mixin{}",
+                            r.mixins,
+                            if r.mixins == 1 { "" } else { "s" }
+                        ));
+                    }
+                    meta.push(format!("id {}", r.mod_id));
+                    if !r.namespaces.is_empty() {
+                        meta.push(format!("namespaces {}", r.namespaces.join(", ")));
+                    }
+                    ui.label(
+                        RichText::new(meta.join(" · "))
+                            .font(theme::semi(11.0))
+                            .color(faint),
+                    );
+                    if r.installed {
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Installed into Horizon home: {}",
+                                r.install_rel
+                            ))
+                            .font(FontId::monospace(11.5))
+                            .color(ok),
+                        );
+                    }
+                    if !r.ports.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Carried: {}", r.ports.join(" · ")))
+                                    .size(12.0)
+                                    .color(dim),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    if !r.skipped.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Not carried: {}", r.skipped.join(" · ")))
+                                    .size(12.0)
+                                    .color(dim),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    if !r.depends.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Needs in Java: {}",
+                                    r.depends.join(", ")
+                                ))
+                                .size(11.5)
+                                .color(faint),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    if let Some(alt) = &r.registry_alt {
+                        let alt_col = if alt.kind == "native-mod" { warn } else { acc };
+                        ui.add_space(4.0);
+                        Frame::none()
+                            .fill(theme::with_alpha(alt_col, 20))
+                            .stroke(Stroke::new(1.0_f32, theme::with_alpha(alt_col, 90)))
+                            .rounding(Rounding::same(10.0))
+                            .inner_margin(Margin::same(10.0))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "Horizon registry match: {} ({}, {}) — {}",
+                                            alt.name, alt.id, alt.kind, alt.note
+                                        ))
+                                        .size(12.0)
+                                        .color(text),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    }
+                }
+                if let Some(e) = &outcome.error {
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(e).size(12.0).color(err)).wrap(),
+                    );
+                }
+            });
+        if dismiss {
+            self.port_outcome = None;
+        }
+        ui.add_space(12.0);
+    }
+
+    fn content_tab(&mut self, ui: &mut Ui, ctx: &egui::Context, kind: &str) {
+        let horizon_mode = self.cfg.search_source == "horizon";
+        let (title, blurb) = match kind {
+            "resourcepack" => (
+                "Resource Packs",
+                "Fetch packs from Modrinth and CurseForge straight into resourcepacks/, or Horizon resource packs from the Horizon registry (switch Source). Enable Java packs in-game under Options -> Resource Packs.",
+            ),
+            "shader" => (
+                "Shaders",
+                "Shader packs land in shaderpacks/ for Java (pair with Iris or OptiFine on Fabric), or in Horizon's shaderpacks/ from the Horizon registry.",
+            ),
+            _ => (
+                "Mods",
+                "Fabric mods from Modrinth and CurseForge (Java Edition needs Loader = Fabric), plus Horizon content mods and native-mod listings from the Horizon registry. Use Port to Horizon to carry a Java mod's assets and data into a Horizon content mod when possible. Cinnabar (Rust Bedrock) is a separate game and doesn't load these.",
+            ),
+        };
+        let text = self.text_col();
+        let dim = self.text_dim();
+        let faint = self.text_faint();
+        let acc = self.accent();
+
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label(RichText::new(title).font(theme::bold(26.0)).color(text));
+                ui.add(egui::Label::new(RichText::new(blurb).size(13.0).color(dim)).wrap());
+                ui.add_space(10.0);
+
+                // ---- search toolbar
+                Frame::none()
+                    .fill(self.card_bg())
+                    .stroke(Stroke::new(1.0_f32, self.stroke()))
+                    .rounding(Rounding::same(16.0))
+                    .inner_margin(Margin::same(14.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let mut do_search = false;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                            let te = egui::TextEdit::singleline(&mut self.search_query)
+                                .hint_text("Search mods, packs, shaders...")
+                                .desired_width(320.0)
+                                .margin(Margin::symmetric(10.0, 7.0));
+                            let resp = ui.add(te);
+                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                do_search = true;
+                            }
+                            let st = theme::ButtonStyle {
+                                top: self.accent_hi(),
+                                bottom: acc,
+                                text: theme::text_on(acc),
+                                radius: 10.0,
+                                height: 34.0,
+                                width: 112.0,
+                                glow: false,
+                            };
+                            if theme::gradient_button(
+                                ui,
+                                if self.searching { "Searching..." } else { "Search" },
+                                !self.searching,
+                                &st,
+                                self.card_bg2(),
+                                faint,
+                            )
+                            .clicked()
+                            {
+                                do_search = true;
+                            }
+                            let src_label = match self.cfg.search_source.as_str() {
+                                "modrinth" => "Modrinth (keyless)",
+                                "curseforge" => "CurseForge (API key)",
+                                "horizon" => "Horizon registry (Rust)",
+                                _ => "Modrinth + CurseForge",
+                            };
+                            egui::ComboBox::from_id_salt(format!("pyre_src_{kind}"))
+                                .selected_text(src_label)
+                                .width(205.0)
+                                .show_ui(ui, |ui| {
+                                    for (val, label) in [
+                                        ("modrinth", "Modrinth (keyless)"),
+                                        ("curseforge", "CurseForge (API key)"),
+                                        ("both", "Modrinth + CurseForge"),
+                                        ("horizon", "Horizon registry (Rust Edition)"),
+                                    ] {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.cfg.search_source,
+                                                val.to_string(),
+                                                label,
+                                            )
+                                            .clicked()
+                                        {
+                                            do_search = true;
+                                        }
+                                    }
+                                });
+                            if self.searching {
+                                ui.spinner();
+                            }
+                        });
+                        if do_search && !self.searching {
+                            self.start_search(ctx);
+                        }
+                        let ver_txt = if horizon_mode {
+                            horizon_store::game_version(
+                                &self.paths.horizon_root(),
+                                &self.cfg.horizon_version,
+                            )
+                        } else if self.cfg.selected_version.is_empty() {
+                            "...".to_string()
+                        } else {
+                            self.cfg.selected_version.clone()
+                        };
+                        let detail = if horizon_mode {
+                            "Horizon registry · installs go to Horizon's home folder (horizon-mods/, resourcepacks/, shaderpacks/)"
+                        } else if kind == "mod" {
+                            "Fabric loader · saved to the active Java profile"
+                        } else {
+                            "all versions · saved to the active Java profile"
+                        };
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Builds for Minecraft {ver_txt} · {detail} · press Install to choose a compatible version"
+                            ))
+                            .font(theme::semi(11.5))
+                            .color(faint),
+                        );
+                    });
+                if let Some(err) = self.search_error.clone() {
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(err).size(12.5).color(self.warn_col()))
+                            .wrap(),
+                    );
+                }
+                if kind == "mod" {
+                    self.port_outcome_ui(ui);
+                }
+                ui.add_space(12.0);
+
+                // ---- installed files
+                let installed = self.installed(kind);
+                Frame::none()
+                    .fill(self.card_bg())
+                    .stroke(Stroke::new(1.0_f32, self.stroke()))
+                    .rounding(Rounding::same(16.0))
+                    .inner_margin(Margin::same(14.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} ({})",
+                                    if horizon_mode {
+                                        "INSTALLED IN HORIZON HOME"
+                                    } else {
+                                        "INSTALLED"
+                                    },
+                                    installed.len()
+                                ))
+                                .font(theme::semi(11.0))
+                                .color(acc),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(egui::Button::new(
+                                        RichText::new("Open folder").font(theme::semi(12.0)),
+                                    ))
+                                    .clicked()
+                                {
+                                    let dir = self.content_dir(kind);
+                                    self.open_folder(&dir);
+                                }
+                            });
+                        });
+                        ui.add_space(2.0);
+                        let mut to_remove: Option<String> = None;
+                        if installed.is_empty() {
+                            ui.label(
+                                RichText::new("Nothing installed yet. Grab something below.")
+                                    .size(12.0)
+                                    .color(dim),
+                            );
+                        } else {
+                            for (i, f) in installed.iter().enumerate() {
+                                if i > 0 {
+                                    ui.add_space(4.0);
+                                    self.hairline(ui);
+                                    ui.add_space(4.0);
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 7.0;
+                                    let (r, _) =
+                                        ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                                    ui.painter().circle_filled(r.center(), 2.6, acc);
+                                    ui.label(
+                                        RichText::new(f)
+                                            .font(FontId::monospace(12.5))
+                                            .color(text),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .small_button(RichText::new("Remove").size(12.0))
+                                            .clicked()
+                                        {
+                                            to_remove = Some(f.clone());
+                                        }
+                                    });
+                                });
+                            }
+                        }
+                        if let Some(f) = to_remove {
+                            self.remove_installed(kind, &f);
+                        }
+                    });
+                ui.add_space(12.0);
+
+                // ---- results
+                if self.results.is_empty() && !self.searching {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("No results yet. Type a query and press Enter — or search with an empty box to list the most downloaded.")
+                                .size(13.0)
+                                .color(dim),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                }
+                let mut install: Option<usize> = None;
+                let mut port: Option<usize> = None;
+                for i in 0..self.results.len() {
+                    let hit = self.results[i].clone();
+                    let icon_tex = self.ensure_icon(ctx, &hit.icon_url);
+                    let card_bg = self.card_bg();
+                    let card_stroke = self.stroke();
+                    Frame::none()
+                        .fill(card_bg)
+                        .stroke(Stroke::new(1.0_f32, card_stroke))
+                        .rounding(Rounding::same(16.0))
+                        .inner_margin(Margin::same(14.0))
+                        .show(ui, |ui| {
+                            let inner_w = ui.available_width();
+                            ui.set_width(inner_w);
+                            let right_w = if hit.project_type == "mod" && hit.source != "Horizon" {
+                                236.0
+                            } else {
+                                114.0
+                            };
+                            ui.horizontal(|ui| {
+                                let (tile, _) =
+                                    ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
+                                let p = ui.painter();
+                                match &icon_tex {
+                                    Some(tex) => {
+                                        theme::paint_rounded_image(p, tile, tex, 12.0, card_bg);
+                                        p.rect_stroke(
+                                            tile.shrink(0.5),
+                                            Rounding::same(12.0),
+                                            Stroke::new(1.0_f32, card_stroke),
+                                        );
+                                    }
+                                    None => {
+                                        let (g1, g2) = match hit.source.as_str() {
+                                            "Modrinth" => (
+                                                Color32::from_rgb(84, 220, 160),
+                                                Color32::from_rgb(28, 150, 110),
+                                            ),
+                                            "Horizon" => (
+                                                Color32::from_rgb(150, 132, 255),
+                                                Color32::from_rgb(84, 62, 220),
+                                            ),
+                                            _ => (
+                                                Color32::from_rgb(255, 158, 88),
+                                                Color32::from_rgb(226, 84, 32),
+                                            ),
+                                        };
+                                        theme::paint_gradient_rounded(p, tile, 12.0, g1, g2);
+                                        let letter = hit
+                                            .title
+                                            .chars()
+                                            .next()
+                                            .map(|c| c.to_uppercase().to_string())
+                                            .unwrap_or_else(|| "?".into());
+                                        p.text(
+                                            tile.center(),
+                                            Align2::CENTER_CENTER,
+                                            &letter,
+                                            theme::bold(19.0),
+                                            Color32::WHITE,
+                                        );
+                                    }
+                                }
+                                ui.add_space(2.0);
+                                ui.vertical(|ui| {
+                                    ui.set_width((inner_w - 46.0 - right_w - 16.0).max(150.0));
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.label(
+                                            RichText::new(&hit.title)
+                                                .font(theme::semi(15.5))
+                                                .color(text),
+                                        );
+                                        let src_col = match hit.source.as_str() {
+                                            "Modrinth" => self.ok_col(),
+                                            "Horizon" => acc,
+                                            _ => self.warn_col(),
+                                        };
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} · {} downloads",
+                                                hit.source,
+                                                mods::count_label(hit.downloads)
+                                            ))
+                                            .font(theme::semi(11.0))
+                                            .color(src_col),
+                                        );
+                                        if !hit.author.is_empty() {
+                                            ui.label(
+                                                RichText::new(format!("· by {}", hit.author))
+                                                    .size(11.5)
+                                                    .color(faint),
+                                            );
+                                        }
+                                        if hit.source == "Horizon" && !hit.horizon_kind.is_empty() {
+                                            let hk = match hit.horizon_kind.as_str() {
+                                                "native-mod" => "native mod (official launcher only)",
+                                                "mod" => "content mod",
+                                                "resourcepack" => "resource pack",
+                                                "shader" | "shaderpack" => "shader",
+                                                other => other,
+                                            };
+                                            ui.label(
+                                                RichText::new(format!("· {hk}"))
+                                                    .size(11.5)
+                                                    .color(faint),
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(2.0);
+                                    let desc: String = if hit.description.chars().count() > 220 {
+                                        format!(
+                                            "{}...",
+                                            hit.description.chars().take(220).collect::<String>()
+                                        )
+                                    } else {
+                                        hit.description.clone()
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(desc).size(12.5).color(dim),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let st = theme::ButtonStyle {
+                                        top: self.accent_hi(),
+                                        bottom: acc,
+                                        text: theme::text_on(acc),
+                                        radius: 10.0,
+                                        height: 36.0,
+                                        width: 96.0,
+                                        glow: false,
+                                    };
+                                    if theme::gradient_button(
+                                        ui,
+                                        "Install",
+                                        self.busy.is_none(),
+                                        &st,
+                                        self.card_bg2(),
+                                        faint,
+                                    )
+                                    .clicked()
+                                    {
+                                        install = Some(i);
+                                    }
+                                    if hit.project_type == "mod" && hit.source != "Horizon" {
+                                        if ui
+                                            .add_enabled(
+                                                self.busy.is_none(),
+                                                egui::Button::new(
+                                                    RichText::new("Port to Horizon").size(12.0),
+                                                )
+                                                .min_size(Vec2::new(120.0, 36.0)),
+                                            )
+                                            .on_hover_text(
+                                                "Download the Java jar, carry its assets and data into a Horizon content mod, and install it only if Horizon can run it.",
+                                            )
+                                            .clicked()
+                                        {
+                                            port = Some(i);
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                    if hit.source == "CurseForge" && self.cfg.cf_api_key.trim().is_empty() {
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("CurseForge needs a free API key from console.curseforge.com — add it in Settings.")
+                                    .size(11.5)
+                                    .color(self.warn_col()),
+                            );
+                        });
+                    }
+                    ui.add_space(8.0);
+                }
+                if let Some(i) = port {
+                    if let Some(hit) = self.results.get(i).cloned() {
+                        self.open_port_picker(ctx, hit);
+                    }
+                } else if let Some(i) = install {
+                    if let Some(hit) = self.results.get(i).cloned() {
+                        self.open_version_picker(ctx, hit);
+                    }
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Sources: Modrinth (keyless) · CurseForge (free API key in Settings) · Horizon registry for Rust Edition · press Install to pick a compatible build")
+                        .font(theme::semi(11.0))
+                        .color(faint),
+                );
+            });
+    }
+
+    // ----- Version chooser modal -------------------------------------------
+
+    pub fn ui_version_picker(&mut self, ctx: &egui::Context) {
+        let Some(picker) = self.version_picker.as_ref() else {
+            return;
+        };
+        let hit = picker.hit.clone();
+        let versions = picker.versions.clone();
+        let loading = picker.loading;
+        let error = picker.error.clone();
+        let recommended = picker.recommended;
+        let mc_version = picker.mc_version.clone();
+        let loader = picker.loader.clone();
+        let port_mode = picker.port_mode;
+        let mut selected = picker.selected;
+        let icon_tex = self.ensure_icon(ctx, &hit.icon_url);
+
+        let acc = self.accent();
+        let text = self.text_col();
+        let dim = self.text_dim();
+        let faint = self.text_faint();
+        let card_bg = self.card_bg();
+        let card_bg2 = self.card_bg2();
+        let stroke = self.stroke();
+        let ok = self.ok_col();
+        let warn = self.warn_col();
+        let err = self.err_col();
+        let can_install = !loading && error.is_none() && selected.is_some() && self.busy.is_none();
+
+        let target = match (&loader, mc_version.is_empty()) {
+            (Some(_), false) => format!("Minecraft {mc_version} · Fabric loader"),
+            (Some(_), true) => "Any Minecraft version · Fabric loader".to_string(),
+            (None, false) => format!("Minecraft {mc_version}"),
+            (None, true) => "Any Minecraft version".to_string(),
+        };
+
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut confirm = false;
+
+        egui::Window::new(if port_mode { "Port to Horizon" } else { "Choose a version" })
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .collapsible(false)
+            .resizable(false)
+            .title_bar(false)
+            .default_width(680.0)
+            .show(ctx, |ui| {
+                ui.set_width(668.0);
+
+                // Header: icon, title, source and what we're matching against.
+                ui.horizontal(|ui| {
+                    let (tile, _) = ui.allocate_exact_size(Vec2::splat(54.0), Sense::hover());
+                    let p = ui.painter();
+                    match &icon_tex {
+                        Some(tex) => {
+                            theme::paint_rounded_image(p, tile, tex, 13.0, card_bg);
+                            p.rect_stroke(
+                                tile.shrink(0.5),
+                                Rounding::same(13.0),
+                                Stroke::new(1.0_f32, stroke),
+                            );
+                        }
+                        None => {
+                            let (g1, g2) = match hit.source.as_str() {
+                                "Modrinth" => (
+                                    Color32::from_rgb(84, 220, 160),
+                                    Color32::from_rgb(28, 150, 110),
+                                ),
+                                "Horizon" => (
+                                    Color32::from_rgb(150, 132, 255),
+                                    Color32::from_rgb(84, 62, 220),
+                                ),
+                                _ => (
+                                    Color32::from_rgb(255, 158, 88),
+                                    Color32::from_rgb(226, 84, 32),
+                                ),
+                            };
+                            theme::paint_gradient_rounded(p, tile, 13.0, g1, g2);
+                            let letter = hit
+                                .title
+                                .chars()
+                                .next()
+                                .map(|c| c.to_uppercase().to_string())
+                                .unwrap_or_else(|| "?".into());
+                            p.text(
+                                tile.center(),
+                                Align2::CENTER_CENTER,
+                                &letter,
+                                theme::bold(22.0),
+                                Color32::WHITE,
+                            );
+                        }
+                    }
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(if port_mode {
+                                "PORT TO HORIZON"
+                            } else {
+                                "CHOOSE A VERSION"
+                            })
+                            .font(theme::semi(10.5))
+                            .color(acc),
+                        );
+                        ui.add_space(1.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&hit.title)
+                                    .font(theme::semi(19.0))
+                                    .color(text),
+                            )
+                            .truncate(),
+                        );
+                        ui.add_space(1.0);
+                        ui.label(
+                            RichText::new(if port_mode {
+                                format!(
+                                    "{} · {} · Java build for a Horizon content-mod port",
+                                    hit.source,
+                                    kind_label(&hit.project_type)
+                                )
+                            } else {
+                                format!(
+                                    "{} · {} · {} downloads",
+                                    hit.source,
+                                    kind_label(&hit.project_type),
+                                    mods::count_label(hit.downloads)
+                                )
+                            })
+                            .font(theme::semi(11.0))
+                            .color(faint),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Close").size(12.5))
+                                    .min_size(Vec2::new(64.0, 28.0)),
+                            )
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 3.2, acc);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} for {target}",
+                            if port_mode {
+                                "Java builds to carry over"
+                            } else {
+                                "Compatible builds for"
+                            }
+                        ))
+                        .font(theme::semi(12.5))
+                        .color(text),
+                    );
+                });
+                ui.add_space(8.0);
+
+                if loading {
+                    ui.add_space(24.0);
+                    ui.vertical_centered(|ui| {
+                        ui.spinner();
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!("Looking up builds that fit {target}..."))
+                                .size(13.0)
+                                .color(dim),
+                        );
+                    });
+                    ui.add_space(24.0);
+                } else if let Some(e) = &error {
+                    Frame::none()
+                        .fill(theme::with_alpha(err, 22))
+                        .stroke(Stroke::new(1.0_f32, theme::with_alpha(err, 90)))
+                        .rounding(Rounding::same(12.0))
+                        .inner_margin(Margin::same(12.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(egui::Label::new(RichText::new(e).size(13.0).color(text)).wrap());
+                        });
+                } else if versions.is_empty() {
+                    Frame::none()
+                        .fill(card_bg2)
+                        .stroke(Stroke::new(1.0_f32, stroke))
+                        .rounding(Rounding::same(12.0))
+                        .inner_margin(Margin::same(14.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(format!(
+                                    "No build of {} matches {target}.",
+                                    hit.title
+                                ))
+                                .font(theme::semi(13.5))
+                                .color(text),
+                            );
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(
+                                    "Pick a different Minecraft version and search again, or install another project.",
+                                )
+                                .size(12.5)
+                                .color(dim),
+                            );
+                        });
+                } else {
+                    ScrollArea::vertical()
+                        .id_salt("pyre_version_rows")
+                        .max_height(326.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            for (i, v) in versions.iter().enumerate() {
+                                let is_sel = selected == Some(i);
+                                let is_best = recommended == Some(i);
+                                let fill = if is_sel {
+                                    theme::mix(card_bg2, acc, 0.10)
+                                } else {
+                                    card_bg2
+                                };
+                                let row = Frame::none()
+                                    .fill(fill)
+                                    .stroke(Stroke::new(
+                                        if is_sel { 1.6_f32 } else { 1.0_f32 },
+                                        if is_sel {
+                                            theme::with_alpha(acc, 220)
+                                        } else {
+                                            stroke
+                                        },
+                                    ))
+                                    .rounding(Rounding::same(12.0))
+                                    .inner_margin(Margin::symmetric(12.0, 9.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 10.0;
+                                            let (r, _) = ui.allocate_exact_size(
+                                                Vec2::splat(18.0),
+                                                Sense::hover(),
+                                            );
+                                            let c = r.center();
+                                            let p = ui.painter();
+                                            if is_sel {
+                                                p.circle_filled(c, 8.5, theme::with_alpha(acc, 46));
+                                                p.circle_stroke(c, 7.5, Stroke::new(1.8_f32, acc));
+                                                p.circle_filled(c, 3.6, acc);
+                                            } else {
+                                                p.circle_stroke(c, 7.5, Stroke::new(1.4_f32, faint));
+                                            }
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 3.0;
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                                    ui.label(
+                                                        RichText::new(&v.name)
+                                                            .font(theme::semi(14.5))
+                                                            .color(text),
+                                                    );
+                                                    let (ch_col, ch_label, ch_fill) =
+                                                        match v.channel.as_str() {
+                                                            "release" => (ok, "RELEASE", 26),
+                                                            "beta" => (warn, "BETA", 26),
+                                                            _ => (err, "ALPHA", 22),
+                                                        };
+                                                    Frame::none()
+                                                        .fill(theme::with_alpha(ch_col, ch_fill))
+                                                        .rounding(Rounding::same(6.0))
+                                                        .inner_margin(Margin::symmetric(6.0, 2.0))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                RichText::new(ch_label)
+                                                                    .font(theme::semi(9.5))
+                                                                    .color(ch_col),
+                                                            );
+                                                        });
+                                                    if is_best {
+                                                        Frame::none()
+                                                            .fill(theme::with_alpha(acc, 34))
+                                                            .stroke(Stroke::new(
+                                                                1.0_f32,
+                                                                theme::with_alpha(acc, 140),
+                                                            ))
+                                                            .rounding(Rounding::same(6.0))
+                                                            .inner_margin(Margin::symmetric(6.0, 2.0))
+                                                            .show(ui, |ui| {
+                                                                ui.label(
+                                                                    RichText::new("BEST MATCH")
+                                                                        .font(theme::semi(9.5))
+                                                                        .color(acc),
+                                                                );
+                                                            });
+                                                    }
+                                                    if !v.compatible {
+                                                        Frame::none()
+                                                            .fill(theme::with_alpha(faint, 22))
+                                                            .rounding(Rounding::same(6.0))
+                                                            .inner_margin(Margin::symmetric(6.0, 2.0))
+                                                            .show(ui, |ui| {
+                                                                ui.label(
+                                                                    RichText::new("OTHER VERSION")
+                                                                        .font(theme::semi(9.5))
+                                                                        .color(faint),
+                                                                );
+                                                            });
+                                                    }
+                                                });
+                                                let mut meta: Vec<String> = Vec::new();
+                                                if !v.file_name.is_empty() {
+                                                    meta.push(v.file_name.clone());
+                                                }
+                                                if !v.mc_versions.is_empty() {
+                                                    let shown: Vec<&str> = v
+                                                        .mc_versions
+                                                        .iter()
+                                                        .take(5)
+                                                        .map(|s| s.as_str())
+                                                        .collect();
+                                                    let extra = v.mc_versions.len().saturating_sub(5);
+                                                    meta.push(if extra > 0 {
+                                                        format!(
+                                                            "MC {} +{extra}",
+                                                            shown.join(", ")
+                                                        )
+                                                    } else {
+                                                        format!("MC {}", shown.join(", "))
+                                                    });
+                                                }
+                                                if v.date.len() >= 10 {
+                                                    meta.push(v.date[..10].to_string());
+                                                }
+                                                if v.downloads > 0 {
+                                                    meta.push(format!(
+                                                        "{} downloads",
+                                                        mods::count_label(v.downloads)
+                                                    ));
+                                                }
+                                                if !meta.is_empty() {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(meta.join("  ·  "))
+                                                                .size(11.5)
+                                                                .color(dim),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                }
+                                            });
+                                        });
+                                    });
+                                let resp = row.response.interact(Sense::click());
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() {
+                                    selected = Some(i);
+                                }
+                            }
+                        });
+                }
+
+                ui.add_space(8.0);
+                let (hr, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().rect_filled(hr, Rounding::same(0.0), stroke);
+                ui.add_space(8.0);
+
+                if !loading && error.is_none() && !versions.is_empty() {
+                    let preview = match selected.and_then(|i| versions.get(i)) {
+                        Some(v) => {
+                            if v.file_name.is_empty() {
+                                v.name.clone()
+                            } else {
+                                v.file_name.clone()
+                            }
+                        }
+                        None => "Pick a build above".to_string(),
+                    };
+                    ui.label(
+                        RichText::new("SELECTED BUILD")
+                            .font(theme::semi(10.0))
+                            .color(faint),
+                    );
+                    ui.add_space(1.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("-> {preview}"))
+                                .font(FontId::monospace(12.0))
+                                .color(dim),
+                        )
+                        .truncate(),
+                    );
+                    ui.add_space(8.0);
+                }
+
+                if port_mode {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Pyre downloads the jar, carries its assets and data into a Horizon content mod, and installs it only if Horizon can run it. Otherwise it lists what didn't port and any matching project in the Horizon registry.",
+                            )
+                            .size(11.5)
+                            .color(faint),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                }
+
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Cancel").size(14.0))
+                                .min_size(Vec2::new(96.0, 38.0)),
+                        )
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                    ui.add_space(2.0);
+                    let st = theme::ButtonStyle {
+                        top: self.accent_hi(),
+                        bottom: acc,
+                        text: theme::text_on(acc),
+                        radius: 10.0,
+                        height: 38.0,
+                        width: 220.0,
+                        glow: can_install,
+                    };
+                    if theme::gradient_button(
+                        ui,
+                        if port_mode {
+                            "Download + port"
+                        } else {
+                            "Install selected"
+                        },
+                        can_install,
+                        &st,
+                        card_bg2,
+                        faint,
+                    )
+                    .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if self.busy.is_some() {
+                        ui.label(
+                            RichText::new("Another install is still running...")
+                                .size(11.5)
+                                .color(faint),
+                        );
+                    }
+                });
+            });
+
+        if let Some(p) = self.version_picker.as_mut() {
+            p.selected = selected;
+        }
+        if close {
+            self.version_picker = None;
+            return;
+        }
+        if confirm && can_install {
+            self.confirm_version_pick(ctx);
+        }
+    }
+}

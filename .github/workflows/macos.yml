@@ -1,0 +1,44 @@
+name: macOS
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Universal Pyre.app (macOS)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust targets
+        run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
+
+      - name: Unit tests
+        run: cargo test --locked
+
+      - name: Build universal app, zip and DMG
+        run: bash macos/build-app.sh --locked
+
+      - name: Check bundle contents
+        run: |
+          test -x dist/Pyre.app/Contents/MacOS/pyre
+          test -f dist/Pyre.app/Contents/Info.plist
+          test -f dist/Pyre.app/Contents/Resources/Pyre.icns
+          lipo -archs dist/Pyre.app/Contents/MacOS/pyre
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" dist/Pyre.app/Contents/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" dist/Pyre.app/Contents/Info.plist
+          codesign --verify --deep --strict dist/Pyre.app
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Pyre-macos-universal
+          path: |
+            dist/Pyre-*-macos-universal.zip
+            dist/Pyre-*-macos-universal.dmg
+          if-no-files-found: error
