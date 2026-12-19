@@ -401,6 +401,50 @@ pub fn ensure_fabric(
     Ok(profile_id)
 }
 
+/// Installs a Fabric profile for an exact loader version, e.g. the one a modpack pins.
+pub fn ensure_fabric_exact(
+    agent: &ureq::Agent,
+    paths: &Paths,
+    mc_id: &str,
+    loader: &str,
+    log: &dyn Fn(String),
+) -> Result<String, String> {
+    let profile_id = format!("fabric-loader-{loader}-{mc_id}");
+    let path = version_json_path(paths, &profile_id);
+    if !path.exists() {
+        let url = format!("{FABRIC_META}/versions/loader/{mc_id}/{loader}/profile/json");
+        let text = agent
+            .get(&url)
+            .call()
+            .map_err(|e| {
+                format!(
+                    "Fabric loader {loader} for Minecraft {mc_id} is not available from Fabric Meta: {}",
+                    describe_err(&e)
+                )
+            })?
+            .into_string()
+            .map_err(|e| e.to_string())?;
+        let v: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("Fabric profile for {loader} was not valid JSON: {e}"))?;
+        if v["libraries"]
+            .as_array()
+            .map_or(true, |a| a.is_empty())
+        {
+            return Err(format!(
+                "Fabric Meta returned an empty profile for loader {loader} / Minecraft {mc_id}."
+            ));
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&path, text).map_err(|e| e.to_string())?;
+        log(format!(
+            "Installed Fabric {loader} profile for {mc_id} (modpack pin)."
+        ));
+    }
+    Ok(profile_id)
+}
+
 // ---------------------------------------------------------------------------
 // Java detection
 // ---------------------------------------------------------------------------

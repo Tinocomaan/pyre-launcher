@@ -1,6 +1,6 @@
 [package]
 name = "pyre"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.80"
 description = "Pyre - a Rust-native Minecraft launcher with Modrinth + CurseForge, resource packs, FPS tuning and a Right Shift quick panel."

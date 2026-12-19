@@ -1,15 +1,18 @@
 use crate::auth;
+use crate::bedrock_store;
 use crate::cinnabar;
 use crate::config::{Config, Paths, Session};
 use crate::horizon;
 use crate::horizon_store;
 use crate::mc;
+use crate::modpacks;
 use crate::mods::{self, ModHit};
 use crate::net;
 use crate::perf;
 use crate::porter;
 use crate::rust_common::{self, Ctx};
 use crate::theme;
+use crate::updater;
 
 use device_query::{DeviceQuery, DeviceState, Keycode};
 use eframe::egui::{self, Color32, Rounding, Stroke, Vec2};
@@ -54,12 +57,6 @@ impl Profile {
         }
     }
 
-    /// Mods, packs and shaders are always filed under the Java instance; the Rust
-    /// editions are separate games with their own folders.
-    pub fn instance(self) -> &'static str {
-        "java"
-    }
-
     pub fn is_java(self) -> bool {
         matches!(self, Profile::Java)
     }
@@ -93,16 +90,20 @@ pub enum Tab {
     Mods,
     Packs,
     Shaders,
+    Modpacks,
+    Bedrock,
     Settings,
     Logs,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [
+    pub const ALL: [Tab; 8] = [
         Tab::Play,
         Tab::Mods,
         Tab::Packs,
         Tab::Shaders,
+        Tab::Modpacks,
+        Tab::Bedrock,
         Tab::Settings,
         Tab::Logs,
     ];
@@ -113,8 +114,19 @@ impl Tab {
             Tab::Mods => "Mods",
             Tab::Packs => "Resource Packs",
             Tab::Shaders => "Shaders",
+            Tab::Modpacks => "Modpacks",
+            Tab::Bedrock => "Bedrock Store",
             Tab::Settings => "Settings",
             Tab::Logs => "Logs",
+        }
+    }
+
+    /// Compact label used in the top navigation bar.
+    pub fn nav_title(self) -> &'static str {
+        match self {
+            Tab::Packs => "Packs",
+            Tab::Bedrock => "Bedrock",
+            other => other.title(),
         }
     }
 
@@ -123,6 +135,28 @@ impl Tab {
             Tab::Mods => Some("mod"),
             Tab::Packs => Some("resourcepack"),
             Tab::Shaders => Some("shader"),
+            Tab::Modpacks => Some("modpack"),
+            Tab::Bedrock => Some("bedrock"),
+            _ => None,
+        }
+    }
+}
+
+/// State of the in-app self-updater.
+#[derive(Clone, Debug)]
+pub enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate(String),
+    Available(updater::UpdateInfo),
+    Downloading { version: String, progress: f64 },
+    Error(String),
+}
+
+impl UpdateState {
+    pub fn available(&self) -> Option<&updater::UpdateInfo> {
+        match self {
+            UpdateState::Available(info) => Some(info),
             _ => None,
         }
     }
@@ -200,6 +234,20 @@ pub enum Ev {
     CinnabarScan(Option<String>),
     /// A Java mod was examined/ported to Horizon.
     PortDone(Box<PortOutcome>),
+    /// Result of checking GitHub releases for a newer Pyre.
+    UpdateChecked(Result<Option<updater::UpdateInfo>, String>),
+    /// Bytes downloaded for the pending update.
+    UpdateProgress {
+        version: String,
+        done: u64,
+        total: Option<u64>,
+    },
+    /// Downloading or staging the update failed; Pyre keeps running as-is.
+    UpdateFailed(String),
+    /// The update helper was started; close the window so it can swap the app.
+    Relaunch,
+    /// A modpack was installed into its own instance.
+    PackInstalled(Box<modpacks::PackInfo>),
 }
 
 #[derive(Clone)]
@@ -261,6 +309,19 @@ pub struct PyreApp {
     pub horizon_releases_loaded: bool,
     pub cinnabar_version: Option<String>,
     pub last_cfg_json: String,
+    /// Selected Bedrock store class slug (`addons`, `texture-packs`, ...).
+    pub bedrock_class: String,
+    /// Installed modpack instances.
+    pub packs: Vec<modpacks::PackInfo>,
+    /// Local pack path typed into the Modpacks tab.
+    pub pack_path_input: String,
+    /// Pack id armed for deletion (second click confirms).
+    pub confirm_delete_pack: Option<String>,
+    pub update_state: UpdateState,
+    pub relaunching: bool,
+    pub discord: crate::discord_rpc::DiscordRpc,
+    pub discord_last_config: (bool, String),
+    pub discord_last_presence: Option<crate::discord_rpc::Presence>,
 }
 
 fn spawn_rshift_monitor(toggles: Arc<AtomicU32>) {
@@ -318,7 +379,12 @@ impl PyreApp {
         spawn_rshift_monitor(toggles.clone());
         let last_cfg_json = serde_json::to_string_pretty(&cfg).unwrap_or_default();
         let overlay_open = cfg.open_overlay_on_start;
-        let app = Self {
+        let packs = modpacks::list_packs(&paths);
+        let auto_update = cfg.auto_update_check;
+        let discord_cfg = (cfg.discord_rpc, cfg.discord_client_id.trim().to_string());
+        let discord = crate::discord_rpc::DiscordRpc::spawn();
+        discord.configure(discord_cfg.0, &discord_cfg.1);
+        let mut app = Self {
             cfg,
             paths,
             art,
@@ -355,8 +421,21 @@ impl PyreApp {
             horizon_releases_loaded: false,
             cinnabar_version: None,
             last_cfg_json,
+            bedrock_class: "addons".to_string(),
+            packs,
+            pack_path_input: String::new(),
+            confirm_delete_pack: None,
+            update_state: UpdateState::Idle,
+            relaunching: false,
+            discord,
+            discord_last_config: discord_cfg,
+            discord_last_presence: None,
         };
+        app.sync_discord_presence();
         app.startup_tasks(&ctx);
+        if auto_update {
+            app.spawn_update_check(&ctx);
+        }
         app
     }
 
@@ -476,6 +555,7 @@ impl PyreApp {
             Ev::JobDone(_label) => {
                 self.busy = None;
                 self.progress = None;
+                self.refresh_packs();
             }
             Ev::Versions(list) => {
                 self.versions = list;
@@ -604,6 +684,60 @@ impl PyreApp {
                 self.logs.push(line);
                 self.port_outcome = Some(*outcome);
             }
+            Ev::UpdateChecked(result) => match result {
+                Ok(Some(info)) => {
+                    let line = format!(
+                        "Pyre {} is available (you're on {}).",
+                        info.version,
+                        updater::current_version()
+                    );
+                    self.logs.push(line.clone());
+                    self.status = line;
+                    self.update_state = UpdateState::Available(info);
+                }
+                Ok(None) => {
+                    self.status = format!(
+                        "Pyre {} is up to date.",
+                        updater::current_version()
+                    );
+                    self.update_state =
+                        UpdateState::UpToDate(updater::current_version().to_string());
+                }
+                Err(e) => {
+                    self.logs.push(format!("[update] {e}"));
+                    self.update_state = UpdateState::Error(e);
+                }
+            },
+            Ev::UpdateProgress {
+                version,
+                done,
+                total,
+            } => {
+                let progress = match total {
+                    Some(t) if t > 0 => (done as f64 / t as f64).clamp(0.0, 1.0),
+                    _ => 0.0,
+                };
+                self.update_state = UpdateState::Downloading { version, progress };
+            }
+            Ev::UpdateFailed(e) => {
+                self.logs.push(format!("[update] {e}"));
+                self.status = format!("Update failed: {e}");
+                self.update_state = UpdateState::Error(e);
+            }
+            Ev::Relaunch => {
+                self.relaunching = true;
+                self.status = "Restarting Pyre into the new version...".into();
+                self.logs
+                    .push("Update helper is swapping Pyre and relaunching it.".into());
+            }
+            Ev::PackInstalled(info) => {
+                self.confirm_delete_pack = None;
+                self.refresh_packs();
+                self.logs.push(format!(
+                    "Modpack {} {} is ready as instance packs/{}.",
+                    info.name, info.version, info.id
+                ));
+            }
         }
     }
 
@@ -629,6 +763,119 @@ impl PyreApp {
                 Err(e) => rep.send(Ev::Error(e)),
             }
             rep.send(Ev::JobDone(label_owned));
+        });
+    }
+
+    /// Pushes the current profile + activity to Discord Rich Presence when it changes.
+    pub fn sync_discord_presence(&mut self) {
+        let cfg_now = (
+            self.cfg.discord_rpc,
+            self.cfg.discord_client_id.trim().to_string(),
+        );
+        if cfg_now != self.discord_last_config {
+            self.discord.configure(cfg_now.0, &cfg_now.1);
+            self.discord_last_config = cfg_now;
+        }
+        let presence = if !self.cfg.discord_rpc {
+            None
+        } else {
+            let details = match self.profile {
+                Profile::Java => "Minecraft Java Edition",
+                Profile::Rust => "Minecraft · Horizon (Rust Edition)",
+                Profile::Bedrock => "Minecraft Bedrock Edition",
+                Profile::RustBedrock => "Minecraft · Cinnabar (Rust Bedrock)",
+            }
+            .to_string();
+            let state = if let Some(busy) = &self.busy {
+                format!("{busy}...")
+            } else {
+                match self.tab {
+                    Tab::Play => {
+                        if let Some(pack) =
+                            modpacks::load_pack(&self.paths, self.cfg.active_modpack.trim())
+                        {
+                            format!("Modpack: {} {}", pack.name, pack.version)
+                        } else if self.cfg.selected_version.is_empty() {
+                            "Ready to launch".to_string()
+                        } else {
+                            format!("Minecraft {}", self.cfg.selected_version)
+                        }
+                    }
+                    Tab::Mods => "Browsing mods".to_string(),
+                    Tab::Packs => "Browsing resource packs".to_string(),
+                    Tab::Shaders => "Browsing shaders".to_string(),
+                    Tab::Modpacks => "Browsing modpacks".to_string(),
+                    Tab::Bedrock => "Browsing Bedrock Store".to_string(),
+                    Tab::Settings => "Tuning settings".to_string(),
+                    Tab::Logs => "Reading logs".to_string(),
+                }
+            };
+            Some(crate::discord_rpc::Presence { details, state })
+        };
+        if presence != self.discord_last_presence {
+            self.discord.set_presence(presence.clone());
+            self.discord_last_presence = presence;
+        }
+    }
+
+    /// Asks GitHub Releases for a newer Pyre in the background.
+    pub fn spawn_update_check(&mut self, ctx: &egui::Context) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading { .. }
+        ) {
+            return;
+        }
+        self.update_state = UpdateState::Checking;
+        let rep = self.reporter(ctx);
+        std::thread::spawn(move || {
+            let agent = net::agent();
+            let result = updater::check(&agent);
+            rep.send(Ev::UpdateChecked(result));
+        });
+    }
+
+    /// Manual "Check now" from Settings.
+    pub fn check_updates(&mut self, ctx: &egui::Context) {
+        self.spawn_update_check(ctx);
+    }
+
+    /// Downloads the pending update, verifies its SHA-256 and starts the
+    /// detached swap helper. `Ev::Relaunch` closes the window when it is ready.
+    pub fn begin_update(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.update_state.available().cloned() else {
+            return;
+        };
+        if matches!(self.update_state, UpdateState::Downloading { .. }) {
+            return;
+        }
+        let rep = self.reporter(ctx);
+        let paths = self.paths.clone();
+        self.error = None;
+        self.status = format!(
+            "Downloading Pyre {} ({:.1} MB)...",
+            info.version,
+            info.size as f64 / (1024.0 * 1024.0)
+        );
+        self.update_state = UpdateState::Downloading {
+            version: info.version.clone(),
+            progress: 0.0,
+        };
+        std::thread::spawn(move || {
+            let agent = net::agent();
+            let version = info.version.clone();
+            let on_bytes = |done: u64, total: Option<u64>| {
+                rep.send(Ev::UpdateProgress {
+                    version: version.clone(),
+                    done,
+                    total,
+                });
+            };
+            let log = |s: String| rep.log(s);
+            match updater::download_and_apply(&agent, &paths, &info, &on_bytes, &log) {
+                Ok(()) => rep.send(Ev::Relaunch),
+                Err(e) => rep.send(Ev::UpdateFailed(e)),
+            }
         });
     }
 
@@ -663,6 +910,7 @@ impl PyreApp {
         let cache_dir = self.paths.cache_dir();
         let horizon_root = self.paths.horizon_root();
         let horizon_pinned = self.cfg.horizon_version.clone();
+        let bedrock_class = self.bedrock_class.clone();
         let rep = self.reporter(ctx);
         self.searching = true;
         self.results_tab = Some(tab);
@@ -672,7 +920,14 @@ impl PyreApp {
             let agent = net::agent();
             let mut all: Vec<ModHit> = Vec::new();
             let mut errs: Vec<String> = Vec::new();
-            if source == "horizon" {
+            if kind == "bedrock" {
+                // The Bedrock store is self-contained: one keyless CurseForge mirror,
+                // one selected class (Add-ons, Texture Packs, Maps, Skins, Scripts).
+                match bedrock_store::search(&agent, &query, &bedrock_class, 24) {
+                    Ok(mut r) => all.append(&mut r),
+                    Err(e) => errs.push(e),
+                }
+            } else if source == "horizon" && kind != "modpack" {
                 let game = horizon_store::game_version(&horizon_root, &horizon_pinned);
                 match horizon_store::load_index(&agent, &cache_dir, false) {
                     Ok(index) => {
@@ -681,37 +936,50 @@ impl PyreApp {
                     Err(e) => errs.push(e),
                 }
             } else {
-                if source != "curseforge" {
+                if source != "curseforge" || kind == "modpack" {
+                    let (search_mc, search_loader, search_kind) = if kind == "modpack" {
+                        // Modpacks pin their own game version and loader.
+                        ("", None, "modpack")
+                    } else {
+                        (mc_version.as_str(), loader.as_deref(), kind)
+                    };
                     match mods::search_modrinth(
                         &agent,
                         &query,
-                        kind,
-                        &mc_version,
-                        loader.as_deref(),
+                        search_kind,
+                        search_mc,
+                        search_loader,
                         24,
                     ) {
                         Ok(mut r) => all.append(&mut r),
                         Err(e) => errs.push(e),
                     }
                 }
-                if source != "modrinth" {
-                    let class_id = match kind {
-                        "resourcepack" => 12,
-                        "shader" => 6552,
-                        _ => 6,
-                    };
-                    match mods::search_curseforge(
-                        &agent,
-                        &cf_key,
-                        &query,
-                        class_id,
-                        kind,
-                        &mc_version,
-                        loader.as_deref(),
-                        24,
-                    ) {
-                        Ok(mut r) => all.append(&mut r),
-                        Err(e) => errs.push(e),
+                if source != "modrinth" || kind == "modpack" {
+                    if kind == "modpack" {
+                        match modpacks::search_curseforge(&agent, &query, 24) {
+                            Ok(mut r) => all.append(&mut r),
+                            Err(e) => errs.push(e),
+                        }
+                    } else {
+                        let class_id = match kind {
+                            "resourcepack" => 12,
+                            "shader" => 6552,
+                            _ => 6,
+                        };
+                        match mods::search_curseforge(
+                            &agent,
+                            &cf_key,
+                            &query,
+                            class_id,
+                            kind,
+                            &mc_version,
+                            loader.as_deref(),
+                            24,
+                        ) {
+                            Ok(mut r) => all.append(&mut r),
+                            Err(e) => errs.push(e),
+                        }
                     }
                 }
             }
@@ -764,6 +1032,15 @@ impl PyreApp {
             };
         let cf_key = self.cfg.cf_api_key.clone();
         let cache_dir = self.paths.cache_dir();
+        // Modpacks and Bedrock packages list every build regardless of the selected
+        // Java version: a modpack pins its own game version/loader.
+        let versions_mc = if is_horizon {
+            mc_version.clone()
+        } else if kind == "modpack" || kind == "bedrock" || source == "Bedrock" {
+            String::new()
+        } else {
+            mc_version.clone()
+        };
         self.version_picker = Some(VersionPicker {
             hit,
             versions: Vec::new(),
@@ -779,11 +1056,22 @@ impl PyreApp {
         std::thread::spawn(move || {
             let agent = net::agent();
             let result = if is_horizon {
-                horizon_store::versions(&agent, &cache_dir, &id, &mc_version)
+                horizon_store::versions(&agent, &cache_dir, &id, &versions_mc)
+            } else if source == "Bedrock" {
+                bedrock_store::versions(&agent, &id)
             } else if source == "Modrinth" {
-                mods::modrinth_versions(&agent, &id, &mc_version, loader.as_deref())
+                mods::modrinth_versions(&agent, &id, &versions_mc, loader.as_deref())
+            } else if kind == "modpack" {
+                modpacks::curseforge_versions(&agent, &id)
             } else {
-                mods::curseforge_versions(&agent, &cf_key, &id, &kind, &mc_version, loader.as_deref())
+                mods::curseforge_versions(
+                    &agent,
+                    &cf_key,
+                    &id,
+                    &kind,
+                    &versions_mc,
+                    loader.as_deref(),
+                )
             };
             rep.send(Ev::VersionsLoaded {
                 source,
@@ -828,6 +1116,52 @@ impl PyreApp {
                 horizon_store::install(
                     &agent, &cache_dir, &home, &project, &version_id, &game, &log,
                 )
+            });
+            return;
+        }
+
+        // Bedrock store packages download into the add-on library; opening the
+        // saved file hands it to Minecraft's own importer.
+        if source == "Bedrock" || kind == "bedrock" {
+            let dest = self.paths.bedrock_library();
+            let label = format!("Installing {title}");
+            self.status = format!("Downloading {title} {version_name} from the Bedrock store...");
+            self.spawn_job(ctx, &label, move |rep| {
+                let agent = net::agent();
+                let log = |s: String| rep.log(s);
+                let name =
+                    bedrock_store::install_file(&agent, &project, &version_id, &dest, &log)?;
+                Ok(format!(
+                    "Saved Bedrock package {name} to {} — press Open to import it into Minecraft.",
+                    dest.display()
+                ))
+            });
+            return;
+        }
+
+        // Modpacks become their own Fabric instances under instances/packs/<id>/.
+        if kind == "modpack" {
+            let paths = self.paths.clone();
+            let label = format!("Installing {title}");
+            self.status = format!("Installing modpack {title} {version_name}...");
+            self.spawn_job(ctx, &label, move |rep| {
+                let agent = net::agent();
+                let log = |s: String| rep.log(s);
+                let progress = |p: f32| rep.progress(p);
+                let info = modpacks::install_from_source(
+                    &agent,
+                    &paths,
+                    &source,
+                    &project,
+                    &version_id,
+                    &log,
+                    &progress,
+                )?;
+                rep.send(Ev::PackInstalled(Box::new(info.clone())));
+                Ok(format!(
+                    "Installed modpack {} {} as instance packs/{}",
+                    info.name, info.version, info.id
+                ))
             });
             return;
         }
@@ -940,7 +1274,7 @@ impl PyreApp {
         } else {
             None
         };
-        let instance = self.profile.instance().to_string();
+        let instance = self.java_instance();
         let instance_dir = self.paths.instance(&instance);
         let label = format!("Installing {title}");
         self.status = format!("Installing {title} {version_name}...");
@@ -999,7 +1333,9 @@ impl PyreApp {
             self.error = Some("Version list is still loading. Try again in a second.".into());
             return;
         }
-        let instance_dir = self.paths.instance(self.profile.instance());
+        let instance = self.java_instance();
+        let instance_dir = self.paths.instance(&instance);
+        let where_dir = format!("{instance}/mods");
         let label = "Installing FPS pack".to_string();
         self.status = "Installing FPS performance pack from Modrinth...".into();
         self.spawn_job(ctx, &label, move |rep| {
@@ -1018,7 +1354,7 @@ impl PyreApp {
             if n == 0 {
                 Err("No FPS pack files could be installed for this version.".into())
             } else {
-                Ok(format!("FPS pack ready: {n} files in java/mods"))
+                Ok(format!("FPS pack ready: {n} files in {where_dir}"))
             }
         });
     }
@@ -1067,8 +1403,14 @@ impl PyreApp {
             });
             return;
         }
-        let mc_version = self.cfg.selected_version.clone();
-        if mc_version.is_empty() {
+        // A selected modpack pins its own Minecraft version and Fabric loader and
+        // runs in its own instance; otherwise launch the default `java` instance.
+        let pack = modpacks::load_pack(&self.paths, self.cfg.active_modpack.trim());
+        let launch_mc = match &pack {
+            Some(p) => p.mc_version.clone(),
+            None => self.cfg.selected_version.clone(),
+        };
+        if launch_mc.is_empty() {
             self.error = Some("Version list is still loading. Give it a second and try again.".into());
             return;
         }
@@ -1078,17 +1420,34 @@ impl PyreApp {
         self.progress = Some(0.0);
         self.spawn_job(ctx, "Launching Minecraft", move |rep| {
             let agent = net::agent();
-            let instance = "java";
-            let instance_dir = paths.instance(instance);
             let log = |s: String| rep.log(s);
-            rep.status("Resolving version...");
-            let need_fabric = cfg.loader == crate::config::Loader::Fabric;
-            let mut ver_id = mc_version.clone();
-            if need_fabric {
-                rep.status("Preparing Fabric loader...");
-                ver_id = mc::ensure_fabric(&agent, &paths, &mc_version, &log)?;
-            }
-            if need_fabric && cfg.auto_perf_pack {
+            let allow_fps_pack;
+            let (instance, mc_version, ver_id) = if let Some(pack) = &pack {
+                rep.status(format!("Preparing modpack {}...", pack.name));
+                let mc_version = pack.mc_version.clone();
+                let ver_id = mc::ensure_fabric_exact(
+                    &agent,
+                    &paths,
+                    &mc_version,
+                    &pack.loader,
+                    &log,
+                )?;
+                allow_fps_pack = false;
+                (format!("packs/{}", pack.id), mc_version, ver_id)
+            } else {
+                rep.status("Resolving version...");
+                let mc_version = cfg.selected_version.clone();
+                let need_fabric = cfg.loader == crate::config::Loader::Fabric;
+                let mut ver_id = mc_version.clone();
+                if need_fabric {
+                    rep.status("Preparing Fabric loader...");
+                    ver_id = mc::ensure_fabric(&agent, &paths, &mc_version, &log)?;
+                }
+                allow_fps_pack = need_fabric;
+                ("java".to_string(), mc_version, ver_id)
+            };
+            let instance_dir = paths.instance(&instance);
+            if allow_fps_pack && cfg.auto_perf_pack {
                 let mods_dir = instance_dir.join("mods");
                 let have = mods::list_installed(&mods_dir, &[".jar"]);
                 if have.is_empty() {
@@ -1115,7 +1474,7 @@ impl PyreApp {
                 &cfg,
                 &session,
                 &ver_id,
-                instance,
+                &instance,
                 &|p| rep.progress(p),
                 &|s| rep.log(s),
             )?;
@@ -1199,6 +1558,17 @@ impl PyreApp {
         self.cfg.search_source == "horizon"
     }
 
+    /// Instance folder used for Java content and launches: the active modpack's
+    /// own instance when it still exists, else the default `java` instance.
+    pub fn java_instance(&self) -> String {
+        let id = self.cfg.active_modpack.trim();
+        if modpacks::valid_pack_id(id) && modpacks::load_pack(&self.paths, id).is_some() {
+            format!("packs/{id}")
+        } else {
+            "java".to_string()
+        }
+    }
+
     pub fn content_dir(&self, kind: &str) -> PathBuf {
         if self.horizon_view() {
             return self
@@ -1206,12 +1576,16 @@ impl PyreApp {
                 .horizon_home()
                 .join(horizon_store::folder_for_kind(kind));
         }
+        let instance = self.java_instance();
         self.paths
-            .instance(self.profile.instance())
+            .instance(&instance)
             .join(mods::content_folder(kind))
     }
 
     pub fn installed(&self, kind: &str) -> Vec<String> {
+        if kind == "bedrock" {
+            return bedrock_store::list_library(&self.paths.bedrock_library());
+        }
         if self.horizon_view() {
             return horizon_store::list_installed(&self.paths.horizon_home(), kind);
         }
@@ -1220,6 +1594,25 @@ impl PyreApp {
     }
 
     pub fn remove_installed(&mut self, kind: &str, file: &str) {
+        if kind == "bedrock" {
+            let name = std::path::Path::new(file)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if name.is_empty() {
+                self.error = Some("That Bedrock file name is not valid.".into());
+                return;
+            }
+            let path = self.paths.bedrock_library().join(name);
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    self.status = format!("Removed {name}");
+                    self.logs.push(format!("Removed {}", path.display()));
+                }
+                Err(e) => self.error = Some(format!("Could not remove {file}: {e}")),
+            }
+            return;
+        }
         if self.horizon_view() {
             let home = self.paths.horizon_home();
             match horizon_store::remove_installed(&home, kind, file) {
@@ -1259,6 +1652,131 @@ impl PyreApp {
         {
             let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
         }
+    }
+
+    /// Opens a file with the OS default handler.
+    pub fn open_file(&self, path: &std::path::Path) {
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open").arg(path).spawn();
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+        }
+    }
+
+    /// Hands a saved Bedrock package (`.mcaddon`, `.mcpack`, `.mcworld`, ...) to
+    /// the OS default handler so Minecraft imports it.
+    pub fn open_bedrock_package(&mut self, name: &str) {
+        let path = self.paths.bedrock_library().join(name);
+        if !path.is_file() {
+            self.error = Some(format!("{name} is no longer in the Bedrock library."));
+            return;
+        }
+        self.open_file(&path);
+        self.status = format!("Opened {name} for Minecraft to import.");
+        self.logs.push(format!("Opened {}", path.display()));
+    }
+
+    // ----- Modpacks ---------------------------------------------------------
+
+    /// Reloads installed modpacks from disk.
+    pub fn refresh_packs(&mut self) {
+        self.packs = modpacks::list_packs(&self.paths);
+    }
+
+    /// Makes a modpack the active Java launch instance (or deactivates it when
+    /// it is already active).
+    pub fn activate_pack(&mut self, id: &str) {
+        if self.cfg.active_modpack.trim() == id {
+            self.cfg.active_modpack.clear();
+            self.status = "Modpack deactivated — Java launches use the default java instance.".into();
+            self.logs.push("Modpack deactivated.".into());
+            return;
+        }
+        match modpacks::load_pack(&self.paths, id) {
+            Some(info) => {
+                self.cfg.active_modpack = info.id.clone();
+                self.status = format!(
+                    "Active modpack: {} {} (Minecraft {}, Fabric {})",
+                    info.name, info.version, info.mc_version, info.loader
+                );
+                self.logs.push(format!(
+                    "Activated modpack {} as instance packs/{}.",
+                    info.name, info.id
+                ));
+            }
+            None => self.error = Some("That modpack is no longer installed.".into()),
+        }
+    }
+
+    /// First click arms deletion; the second removes the pack instance.
+    pub fn delete_pack_action(&mut self, id: &str) {
+        if self.confirm_delete_pack.as_deref() != Some(id) {
+            self.confirm_delete_pack = Some(id.to_string());
+            return;
+        }
+        self.confirm_delete_pack = None;
+        match modpacks::delete_pack(&self.paths, id) {
+            Ok(id) => {
+                if self.cfg.active_modpack.trim() == id {
+                    self.cfg.active_modpack.clear();
+                }
+                self.refresh_packs();
+                self.status = format!("Deleted modpack {id}");
+                self.logs.push(format!("Deleted modpack instance packs/{id}."));
+            }
+            Err(e) => self.error = Some(format!("Could not delete modpack {id}: {e}")),
+        }
+    }
+
+    fn import_pack_file(&mut self, ctx: &egui::Context, path: &std::path::Path) {
+        if self.busy.is_some() {
+            self.error = Some("Finish the current job before importing a modpack.".into());
+            return;
+        }
+        let path = path.to_path_buf();
+        let paths = self.paths.clone();
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("modpack")
+            .to_string();
+        let label = format!("Importing {name}");
+        self.status = format!("Importing {name}...");
+        self.spawn_job(ctx, &label, move |rep| {
+            let agent = net::agent();
+            let log = |s: String| rep.log(s);
+            let progress = |p: f32| rep.progress(p);
+            let info = modpacks::import_file(&agent, &paths, &path, &log, &progress)?;
+            rep.send(Ev::PackInstalled(Box::new(info.clone())));
+            Ok(format!(
+                "Imported modpack {} {} as instance packs/{}",
+                info.name, info.version, info.id
+            ))
+        });
+    }
+
+    pub fn import_pack_path(&mut self, ctx: &egui::Context, raw: &str) {
+        let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+        if trimmed.is_empty() {
+            self.error = Some(
+                "Type the path to a .mrpack or CurseForge modpack .zip first.".into(),
+            );
+            return;
+        }
+        let path = std::path::PathBuf::from(trimmed);
+        if !path.is_file() {
+            self.error = Some(format!("{} is not a file.", path.display()));
+            return;
+        }
+        self.import_pack_file(ctx, &path);
+        self.pack_path_input.clear();
     }
 
     pub fn on_tab_click(&mut self, tab: Tab, ctx: &egui::Context) {
@@ -1640,6 +2158,24 @@ impl eframe::App for PyreApp {
         while let Ok(ev) = self.rx.try_recv() {
             self.handle_event(ev, ctx);
         }
+        // Dropping a .mrpack or CurseForge pack zip on the window imports it.
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .filter(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "mrpack" | "zip"))
+                        .unwrap_or(false)
+                })
+                .collect()
+        });
+        if let Some(path) = dropped.into_iter().next() {
+            self.tab = Tab::Modpacks;
+            self.import_pack_file(ctx, &path);
+        }
         if self.session.user_type == "legacy" {
             let fresh = auth::offline_session(&self.cfg.player_name);
             if fresh.name != self.session.name || fresh.uuid != self.session.uuid {
@@ -1667,6 +2203,12 @@ impl eframe::App for PyreApp {
             self.ui_error_toast(ctx);
         }
         self.persist_if_changed();
+        self.sync_discord_presence();
+        if self.relaunching {
+            // The detached helper is waiting for this PID to exit before it swaps
+            // Pyre.exe / Pyre.app in place and relaunches.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         ctx.request_repaint_after(Duration::from_millis(70));
     }
 }

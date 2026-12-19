@@ -5,11 +5,15 @@
 
 mod app;
 mod auth;
+mod bedrock_store;
+mod cf;
 mod cinnabar;
 mod config;
+mod discord_rpc;
 mod horizon;
 mod horizon_store;
 mod mc;
+mod modpacks;
 mod mods;
 mod net;
 mod perf;
@@ -18,6 +22,7 @@ mod rust_common;
 mod theme;
 mod ui;
 mod ui_settings;
+mod updater;
 
 use app::PyreApp;
 use std::sync::Arc;

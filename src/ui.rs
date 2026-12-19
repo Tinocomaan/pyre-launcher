@@ -1,8 +1,10 @@
 use crate::app::{Profile, PyreApp, Tab};
+use crate::bedrock_store;
 use crate::cinnabar;
 use crate::config::GcPreset;
 use crate::horizon;
 use crate::horizon_store;
+use crate::modpacks;
 use crate::mods;
 use crate::theme;
 use eframe::egui::{
@@ -50,6 +52,8 @@ fn kind_label(kind: &str) -> &'static str {
         "mod" => "Mod",
         "resourcepack" => "Resource pack",
         "shader" => "Shader",
+        "modpack" => "Modpack",
+        "bedrock" => "Bedrock package",
         _ => "Project",
     }
 }
@@ -64,9 +68,9 @@ impl PyreApp {
         let acc = self.accent();
         let dim = self.text_dim();
         let text_col = self.text_col();
-        let nowrap = theme::semi(14.0);
+        let nowrap = theme::semi(13.5);
         let galley = ui.painter().layout_no_wrap(label.to_string(), nowrap.clone(), text_col);
-        let size = Vec2::new(galley.size().x + 28.0, 34.0);
+        let size = Vec2::new(galley.size().x + 20.0, 32.0);
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
         let hovered = resp.hovered();
         let p = ui.painter();
@@ -87,12 +91,12 @@ impl PyreApp {
 
     pub fn ui_top(&mut self, ctx: &egui::Context) {
         let nav_bg = self.nav_bg();
-        let faint = self.text_faint();
         let stroke = self.stroke();
         let text = self.text_col();
         let mut clicked: Option<Tab> = None;
         let current = self.tab;
         let online = self.session.user_type == "msa";
+        let update_info = self.update_state.available().cloned();
         let session_label = if online {
             format!("MS · {}", self.session.name)
         } else {
@@ -126,17 +130,11 @@ impl PyreApp {
                         });
                     ui.add_space(14.0);
                     for t in Tab::ALL {
-                        if self.nav_pill(ui, t.title(), t == current) {
+                        if self.nav_pill(ui, t.nav_title(), t == current) {
                             clicked = Some(t);
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("Ad-free · zero telemetry")
-                                .font(theme::semi(11.0))
-                                .color(faint),
-                        );
-                        ui.add_space(6.0);
                         Frame::none()
                             .fill(self.card_bg2())
                             .stroke(Stroke::new(1.0_f32, stroke))
@@ -158,6 +156,49 @@ impl PyreApp {
                                     );
                                 });
                             });
+                        if let Some(info) = &update_info {
+                            ui.add_space(6.0);
+                            let label = format!("Update {}", info.version);
+                            let galley = ui.painter().layout_no_wrap(
+                                label.clone(),
+                                theme::semi(11.5),
+                                text,
+                            );
+                            let w = galley.size().x + 30.0;
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+                            let hovered = resp.hovered();
+                            let p = ui.painter();
+                            p.rect_filled(
+                                rect,
+                                Rounding::same(14.0),
+                                theme::with_alpha(self.accent(), if hovered { 68 } else { 38 }),
+                            );
+                            p.rect_stroke(
+                                rect.shrink(0.5),
+                                Rounding::same(14.0),
+                                Stroke::new(1.0_f32, theme::with_alpha(self.accent(), 160)),
+                            );
+                            p.circle_filled(
+                                Pos2::new(rect.left() + 12.0, rect.center().y),
+                                3.2,
+                                self.accent(),
+                            );
+                            p.galley(
+                                Pos2::new(
+                                    rect.left() + 21.0,
+                                    rect.center().y - galley.size().y * 0.5,
+                                ),
+                                galley,
+                                self.accent(),
+                            );
+                            if hovered {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() {
+                                clicked = Some(Tab::Settings);
+                            }
+                        }
                     });
                 });
                 ui.painter().hline(
@@ -272,6 +313,8 @@ impl PyreApp {
                     Tab::Mods => self.content_tab(ui, ctx, "mod"),
                     Tab::Packs => self.content_tab(ui, ctx, "resourcepack"),
                     Tab::Shaders => self.content_tab(ui, ctx, "shader"),
+                    Tab::Modpacks => self.modpacks_tab(ui, ctx),
+                    Tab::Bedrock => self.content_tab(ui, ctx, "bedrock"),
                     Tab::Settings => self.settings_tab(ui, ctx),
                     Tab::Logs => self.logs_tab(ui),
                 }
@@ -599,6 +642,8 @@ impl PyreApp {
         let mod_count = self.installed("mod").len();
         let pack_count = self.installed("resourcepack").len();
         let shader_count = self.installed("shader").len();
+        let active_pack = modpacks::load_pack(&self.paths, self.cfg.active_modpack.trim());
+        let java_folder = self.paths.instance(&self.java_instance());
 
         Frame::none()
             .fill(self.card_bg())
@@ -813,6 +858,19 @@ impl PyreApp {
                     },
                 };
                 ui.add(egui::Label::new(RichText::new(loader_line).size(12.5).color(dim)).wrap());
+                if profile.is_java() {
+                    if let Some(p) = &active_pack {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Active modpack: {} {} · launches Minecraft {} with Fabric loader {} from instance packs/{}",
+                                p.name, p.version, p.mc_version, p.loader, p.id
+                            ))
+                            .size(12.0)
+                            .color(acc),
+                        );
+                    }
+                }
 
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
@@ -868,7 +926,7 @@ impl PyreApp {
                             Profile::Rust => self.paths.horizon_home(),
                             Profile::RustBedrock => cinnabar::data_dir()
                                 .unwrap_or_else(|| self.paths.root.clone()),
-                            _ => self.paths.instance(self.profile.instance()),
+                            _ => java_folder.clone(),
                         };
                         self.open_folder(&dir);
                     }
@@ -1224,7 +1282,7 @@ impl PyreApp {
     }
 
     fn content_tab(&mut self, ui: &mut Ui, ctx: &egui::Context, kind: &str) {
-        let horizon_mode = self.cfg.search_source == "horizon";
+        let horizon_mode = kind != "bedrock" && self.cfg.search_source == "horizon";
         let (title, blurb) = match kind {
             "resourcepack" => (
                 "Resource Packs",
@@ -1233,6 +1291,10 @@ impl PyreApp {
             "shader" => (
                 "Shaders",
                 "Shader packs land in shaderpacks/ for Java (pair with Iris or OptiFine on Fabric), or in Horizon's shaderpacks/ from the Horizon registry.",
+            ),
+            "bedrock" => (
+                "Bedrock Store",
+                "Add-ons, texture packs, maps, skins and scripts from CurseForge's Minecraft Bedrock catalog (keyless). Packages land in Pyre's Bedrock library; press Open to hand .mcaddon / .mcpack / .mcworld files to Minecraft's importer.",
             ),
             _ => (
                 "Mods",
@@ -1262,8 +1324,14 @@ impl PyreApp {
                         let mut do_search = false;
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                            let hint = match kind {
+                                "bedrock" => "Search Bedrock add-ons, packs, maps...",
+                                "resourcepack" => "Search resource packs...",
+                                "shader" => "Search shaders...",
+                                _ => "Search mods...",
+                            };
                             let te = egui::TextEdit::singleline(&mut self.search_query)
-                                .hint_text("Search mods, packs, shaders...")
+                                .hint_text(hint)
                                 .desired_width(320.0)
                                 .margin(Margin::symmetric(10.0, 7.0));
                             let resp = ui.add(te);
@@ -1291,34 +1359,53 @@ impl PyreApp {
                             {
                                 do_search = true;
                             }
-                            let src_label = match self.cfg.search_source.as_str() {
-                                "modrinth" => "Modrinth (keyless)",
-                                "curseforge" => "CurseForge (API key)",
-                                "horizon" => "Horizon registry (Rust)",
-                                _ => "Modrinth + CurseForge",
-                            };
-                            egui::ComboBox::from_id_salt(format!("pyre_src_{kind}"))
-                                .selected_text(src_label)
-                                .width(205.0)
-                                .show_ui(ui, |ui| {
-                                    for (val, label) in [
-                                        ("modrinth", "Modrinth (keyless)"),
-                                        ("curseforge", "CurseForge (API key)"),
-                                        ("both", "Modrinth + CurseForge"),
-                                        ("horizon", "Horizon registry (Rust Edition)"),
-                                    ] {
-                                        if ui
-                                            .selectable_value(
-                                                &mut self.cfg.search_source,
-                                                val.to_string(),
+                            if kind == "bedrock" {
+                                let prev = self.bedrock_class.clone();
+                                egui::ComboBox::from_id_salt("pyre_bedrock_class")
+                                    .selected_text(bedrock_store::class_label(&self.bedrock_class))
+                                    .width(170.0)
+                                    .show_ui(ui, |ui| {
+                                        for (slug, label, _) in bedrock_store::CLASSES {
+                                            ui.selectable_value(
+                                                &mut self.bedrock_class,
+                                                slug.to_string(),
                                                 label,
-                                            )
-                                            .clicked()
-                                        {
-                                            do_search = true;
+                                            );
                                         }
-                                    }
-                                });
+                                    });
+                                if self.bedrock_class != prev {
+                                    do_search = true;
+                                }
+                            } else {
+                                let src_label = match self.cfg.search_source.as_str() {
+                                    "modrinth" => "Modrinth (keyless)",
+                                    "curseforge" => "CurseForge (API key)",
+                                    "horizon" => "Horizon registry (Rust)",
+                                    _ => "Modrinth + CurseForge",
+                                };
+                                egui::ComboBox::from_id_salt(format!("pyre_src_{kind}"))
+                                    .selected_text(src_label)
+                                    .width(205.0)
+                                    .show_ui(ui, |ui| {
+                                        for (val, label) in [
+                                            ("modrinth", "Modrinth (keyless)"),
+                                            ("curseforge", "CurseForge (API key)"),
+                                            ("both", "Modrinth + CurseForge"),
+                                            ("horizon", "Horizon registry (Rust Edition)"),
+                                        ] {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.cfg.search_source,
+                                                    val.to_string(),
+                                                    label,
+                                                )
+                                                .clicked()
+                                            {
+                                                do_search = true;
+                                            }
+                                        }
+                                    });
+                            }
                             if self.searching {
                                 ui.spinner();
                             }
@@ -1339,18 +1426,24 @@ impl PyreApp {
                         let detail = if horizon_mode {
                             "Horizon registry · installs go to Horizon's home folder (horizon-mods/, resourcepacks/, shaderpacks/)"
                         } else if kind == "mod" {
-                            "Fabric loader · saved to the active Java profile"
+                            "Fabric loader · saved to the active Java instance"
+                        } else if kind == "bedrock" {
+                            "add-ons, packs, maps, skins and scripts · saved to Pyre's Bedrock library"
                         } else {
-                            "all versions · saved to the active Java profile"
+                            "all versions · saved to the active Java instance"
                         };
                         ui.add_space(2.0);
-                        ui.label(
-                            RichText::new(format!(
+                        let line = if kind == "bedrock" {
+                            format!(
+                                "{} catalog · {detail} · press Install to pick a package file",
+                                bedrock_store::class_label(&self.bedrock_class)
+                            )
+                        } else {
+                            format!(
                                 "Builds for Minecraft {ver_txt} · {detail} · press Install to choose a compatible version"
-                            ))
-                            .font(theme::semi(11.5))
-                            .color(faint),
-                        );
+                            )
+                        };
+                        ui.label(RichText::new(line).font(theme::semi(11.5)).color(faint));
                     });
                 if let Some(err) = self.search_error.clone() {
                     ui.add_space(6.0);
@@ -1374,18 +1467,17 @@ impl PyreApp {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
+                            let heading = if kind == "bedrock" {
+                                "BEDROCK LIBRARY"
+                            } else if horizon_mode {
+                                "INSTALLED IN HORIZON HOME"
+                            } else {
+                                "INSTALLED"
+                            };
                             ui.label(
-                                RichText::new(format!(
-                                    "{} ({})",
-                                    if horizon_mode {
-                                        "INSTALLED IN HORIZON HOME"
-                                    } else {
-                                        "INSTALLED"
-                                    },
-                                    installed.len()
-                                ))
-                                .font(theme::semi(11.0))
-                                .color(acc),
+                                RichText::new(format!("{heading} ({})", installed.len()))
+                                    .font(theme::semi(11.0))
+                                    .color(acc),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui
@@ -1394,19 +1486,25 @@ impl PyreApp {
                                     ))
                                     .clicked()
                                 {
-                                    let dir = self.content_dir(kind);
+                                    let dir = if kind == "bedrock" {
+                                        self.paths.bedrock_library()
+                                    } else {
+                                        self.content_dir(kind)
+                                    };
                                     self.open_folder(&dir);
                                 }
                             });
                         });
                         ui.add_space(2.0);
                         let mut to_remove: Option<String> = None;
+                        let mut to_open: Option<String> = None;
                         if installed.is_empty() {
-                            ui.label(
-                                RichText::new("Nothing installed yet. Grab something below.")
-                                    .size(12.0)
-                                    .color(dim),
-                            );
+                            let empty = if kind == "bedrock" {
+                                "The Bedrock library is empty. Search the catalog below and press Install."
+                            } else {
+                                "Nothing installed yet. Grab something below."
+                            };
+                            ui.label(RichText::new(empty).size(12.0).color(dim));
                         } else {
                             for (i, f) in installed.iter().enumerate() {
                                 if i > 0 {
@@ -1431,9 +1529,22 @@ impl PyreApp {
                                         {
                                             to_remove = Some(f.clone());
                                         }
+                                        if kind == "bedrock"
+                                            && ui
+                                                .small_button(RichText::new("Open").size(12.0))
+                                                .on_hover_text(
+                                                    "Hand this package to Minecraft's importer",
+                                                )
+                                                .clicked()
+                                        {
+                                            to_open = Some(f.clone());
+                                        }
                                     });
                                 });
                             }
+                        }
+                        if let Some(f) = to_open {
+                            self.open_bedrock_package(&f);
                         }
                         if let Some(f) = to_remove {
                             self.remove_installed(kind, &f);
@@ -1496,6 +1607,10 @@ impl PyreApp {
                                                 Color32::from_rgb(150, 132, 255),
                                                 Color32::from_rgb(84, 62, 220),
                                             ),
+                                            "Bedrock" => (
+                                                Color32::from_rgb(72, 214, 180),
+                                                Color32::from_rgb(26, 140, 128),
+                                            ),
                                             _ => (
                                                 Color32::from_rgb(255, 158, 88),
                                                 Color32::from_rgb(226, 84, 32),
@@ -1530,6 +1645,7 @@ impl PyreApp {
                                         let src_col = match hit.source.as_str() {
                                             "Modrinth" => self.ok_col(),
                                             "Horizon" => acc,
+                                            "Bedrock" => Color32::from_rgb(72, 214, 180),
                                             _ => self.warn_col(),
                                         };
                                         ui.label(
@@ -1544,6 +1660,13 @@ impl PyreApp {
                                         if !hit.author.is_empty() {
                                             ui.label(
                                                 RichText::new(format!("· by {}", hit.author))
+                                                    .size(11.5)
+                                                    .color(faint),
+                                            );
+                                        }
+                                        if hit.source == "Bedrock" && !hit.horizon_kind.is_empty() {
+                                            ui.label(
+                                                RichText::new(format!("· {}", hit.horizon_kind))
                                                     .size(11.5)
                                                     .color(faint),
                                             );
@@ -1644,10 +1767,516 @@ impl PyreApp {
                     }
                 }
                 ui.add_space(8.0);
+                let footer = if kind == "bedrock" {
+                    "Source: CurseForge Bedrock catalog via the public api.curse.tools mirror (no API key) · press Install to pick a package · press Open on a library file to import it into Minecraft"
+                } else {
+                    "Sources: Modrinth (keyless) · CurseForge (free API key in Settings) · Horizon registry for Rust Edition · press Install to pick a compatible build"
+                };
                 ui.label(
-                    RichText::new("Sources: Modrinth (keyless) · CurseForge (free API key in Settings) · Horizon registry for Rust Edition · press Install to pick a compatible build")
+                    RichText::new(footer)
                         .font(theme::semi(11.0))
                         .color(faint),
+                );
+            });
+    }
+
+    // ----- Modpacks tab ----------------------------------------------------
+
+    fn modpacks_tab(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let text = self.text_col();
+        let dim = self.text_dim();
+        let faint = self.text_faint();
+        let acc = self.accent();
+
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Modpacks")
+                        .font(theme::bold(26.0))
+                        .color(text),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Fabric modpacks from Modrinth (.mrpack) and CurseForge, plus local packs you drag in or import by path. Each pack becomes its own instance under instances/packs/ and pins the Minecraft version and exact Fabric loader it needs. Forge, NeoForge and Quilt packs are rejected.",
+                        )
+                        .size(13.0)
+                        .color(dim),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(10.0);
+
+                // Active pack banner.
+                if let Some(active) = modpacks::load_pack(&self.paths, self.cfg.active_modpack.trim())
+                {
+                    Frame::none()
+                        .fill(theme::with_alpha(acc, 24))
+                        .stroke(Stroke::new(1.2_f32, theme::with_alpha(acc, 150)))
+                        .rounding(Rounding::same(14.0))
+                        .inner_margin(Margin::same(14.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let (r, _) =
+                                    ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
+                                ui.painter().circle_filled(r.center(), 3.6, acc);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Active modpack: {} {}",
+                                        active.name, active.version
+                                    ))
+                                    .font(theme::semi(14.0))
+                                    .color(text),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Minecraft {} · Fabric {} · instance packs/{}",
+                                        active.mc_version, active.loader, active.id
+                                    ))
+                                    .size(12.0)
+                                    .color(dim),
+                                );
+                                if ui
+                                    .small_button(RichText::new("Deactivate").size(12.0))
+                                    .on_hover_text(
+                                        "Java launches and installs go back to the default java instance",
+                                    )
+                                    .clicked()
+                                {
+                                    let id = active.id.clone();
+                                    self.activate_pack(&id);
+                                }
+                            });
+                        });
+                    ui.add_space(10.0);
+                }
+
+                // Local import.
+                Frame::none()
+                    .fill(self.card_bg())
+                    .stroke(Stroke::new(1.0_f32, self.stroke()))
+                    .rounding(Rounding::same(16.0))
+                    .inner_margin(Margin::same(14.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new("IMPORT A LOCAL PACK")
+                                .font(theme::semi(11.0))
+                                .color(acc),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                            let te = egui::TextEdit::singleline(&mut self.pack_path_input)
+                                .hint_text("Path to a .mrpack or CurseForge modpack .zip")
+                                .desired_width(420.0)
+                                .margin(Margin::symmetric(10.0, 7.0));
+                            let resp = ui.add(te);
+                            let enter = resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let st = theme::ButtonStyle {
+                                top: self.accent_hi(),
+                                bottom: acc,
+                                text: theme::text_on(acc),
+                                radius: 10.0,
+                                height: 34.0,
+                                width: 118.0,
+                                glow: false,
+                            };
+                            let clicked = theme::gradient_button(
+                                ui,
+                                "Import pack",
+                                self.busy.is_none(),
+                                &st,
+                                self.card_bg2(),
+                                faint,
+                            )
+                            .clicked();
+                            if (clicked || enter) && self.busy.is_none() {
+                                let raw = self.pack_path_input.clone();
+                                self.import_pack_path(ctx, &raw);
+                            }
+                        });
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(
+                                "Tip: you can also drag a .mrpack or modpack .zip anywhere onto the Pyre window.",
+                            )
+                            .size(11.5)
+                            .color(faint),
+                        );
+                    });
+                ui.add_space(12.0);
+
+                // Installed packs.
+                let packs = self.packs.clone();
+                Frame::none()
+                    .fill(self.card_bg())
+                    .stroke(Stroke::new(1.0_f32, self.stroke()))
+                    .rounding(Rounding::same(16.0))
+                    .inner_margin(Margin::same(14.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("INSTALLED MODPACKS ({})", packs.len()))
+                                    .font(theme::semi(11.0))
+                                    .color(acc),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(egui::Button::new(
+                                        RichText::new("Open packs folder").font(theme::semi(12.0)),
+                                    ))
+                                    .clicked()
+                                {
+                                    let dir = modpacks::packs_root(&self.paths);
+                                    self.open_folder(&dir);
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        if packs.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "No modpacks installed yet. Search below or import a local pack.",
+                                    )
+                                    .size(12.5)
+                                    .color(dim),
+                                )
+                                .wrap(),
+                            );
+                        } else {
+                            let active_id = self.cfg.active_modpack.trim().to_string();
+                            let mut activate: Option<String> = None;
+                            let mut remove: Option<String> = None;
+                            for (i, p) in packs.iter().enumerate() {
+                                if i > 0 {
+                                    ui.add_space(6.0);
+                                    self.hairline(ui);
+                                    ui.add_space(6.0);
+                                }
+                                let is_active = active_id == p.id;
+                                let armed = self.confirm_delete_pack.as_deref() == Some(&p.id);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let (dot, _) = ui.allocate_exact_size(
+                                        Vec2::splat(8.0),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(
+                                        dot.center(),
+                                        3.0,
+                                        if is_active { acc } else { faint },
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("{} {}", p.name, p.version))
+                                            .font(theme::semi(14.0))
+                                            .color(text),
+                                    );
+                                    if is_active {
+                                        ui.label(
+                                            RichText::new("ACTIVE")
+                                                .font(theme::semi(9.5))
+                                                .color(acc),
+                                        );
+                                    }
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Minecraft {} · Fabric {} · {}",
+                                            p.mc_version, p.loader, p.source
+                                        ))
+                                        .size(11.5)
+                                        .color(dim),
+                                    );
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if ui
+                                        .add_enabled(
+                                            self.busy.is_none(),
+                                            egui::Button::new(
+                                                RichText::new(if is_active {
+                                                    "Active — click to switch off"
+                                                } else {
+                                                    "Use this pack"
+                                                })
+                                                .size(12.0),
+                                            )
+                                            .min_size(Vec2::new(120.0, 28.0)),
+                                        )
+                                        .on_hover_text(
+                                            "Java launches run this pack's Minecraft version and Fabric loader in its own instance",
+                                        )
+                                        .clicked()
+                                    {
+                                        activate = Some(p.id.clone());
+                                    }
+                                    if ui
+                                        .small_button(RichText::new("Open folder").size(12.0))
+                                        .clicked()
+                                    {
+                                        let dir = self
+                                            .paths
+                                            .instance(&format!("packs/{}", p.id));
+                                        self.open_folder(&dir);
+                                    }
+                                    if ui
+                                        .small_button(
+                                            RichText::new(if armed {
+                                                "Click again to delete"
+                                            } else {
+                                                "Delete"
+                                            })
+                                            .size(12.0),
+                                        )
+                                        .clicked()
+                                    {
+                                        remove = Some(p.id.clone());
+                                    }
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "instance packs/{} · {} files",
+                                            p.id, p.file_count
+                                        ))
+                                        .size(11.0)
+                                        .color(faint),
+                                    );
+                                });
+                            }
+                            if let Some(id) = activate {
+                                self.activate_pack(&id);
+                            } else if let Some(id) = remove {
+                                self.delete_pack_action(&id);
+                            }
+                        }
+                    });
+                ui.add_space(12.0);
+
+                // Search toolbar.
+                Frame::none()
+                    .fill(self.card_bg())
+                    .stroke(Stroke::new(1.0_f32, self.stroke()))
+                    .rounding(Rounding::same(16.0))
+                    .inner_margin(Margin::same(14.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let mut do_search = false;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                            let te = egui::TextEdit::singleline(&mut self.search_query)
+                                .hint_text("Search modpacks...")
+                                .desired_width(360.0)
+                                .margin(Margin::symmetric(10.0, 7.0));
+                            let resp = ui.add(te);
+                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                do_search = true;
+                            }
+                            let st = theme::ButtonStyle {
+                                top: self.accent_hi(),
+                                bottom: acc,
+                                text: theme::text_on(acc),
+                                radius: 10.0,
+                                height: 34.0,
+                                width: 112.0,
+                                glow: false,
+                            };
+                            if theme::gradient_button(
+                                ui,
+                                if self.searching { "Searching..." } else { "Search" },
+                                !self.searching,
+                                &st,
+                                self.card_bg2(),
+                                faint,
+                            )
+                            .clicked()
+                            {
+                                do_search = true;
+                            }
+                            if self.searching {
+                                ui.spinner();
+                            }
+                        });
+                        if do_search && !self.searching {
+                            self.start_search(ctx);
+                        }
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(
+                                "Modrinth + CurseForge modpack index (keyless mirror) · no Minecraft version filter · press Install to pick a pack version",
+                            )
+                            .font(theme::semi(11.5))
+                            .color(faint),
+                        );
+                    });
+                if let Some(err) = self.search_error.clone() {
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(err).size(12.5).color(self.warn_col()))
+                            .wrap(),
+                    );
+                }
+                ui.add_space(12.0);
+
+                // Results.
+                if self.results.is_empty() && !self.searching {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "No modpack results yet. Search by name, or search with an empty box to list the most downloaded packs.",
+                            )
+                            .size(13.0)
+                            .color(dim),
+                        )
+                        .wrap(),
+                    );
+                }
+                let mut install: Option<usize> = None;
+                for i in 0..self.results.len() {
+                    let hit = self.results[i].clone();
+                    let icon_tex = self.ensure_icon(ctx, &hit.icon_url);
+                    let card_bg = self.card_bg();
+                    let card_stroke = self.stroke();
+                    Frame::none()
+                        .fill(card_bg)
+                        .stroke(Stroke::new(1.0_f32, card_stroke))
+                        .rounding(Rounding::same(16.0))
+                        .inner_margin(Margin::same(14.0))
+                        .show(ui, |ui| {
+                            let inner_w = ui.available_width();
+                            ui.set_width(inner_w);
+                            ui.horizontal(|ui| {
+                                let (tile, _) =
+                                    ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
+                                let p = ui.painter();
+                                match &icon_tex {
+                                    Some(tex) => {
+                                        theme::paint_rounded_image(p, tile, tex, 12.0, card_bg);
+                                        p.rect_stroke(
+                                            tile.shrink(0.5),
+                                            Rounding::same(12.0),
+                                            Stroke::new(1.0_f32, card_stroke),
+                                        );
+                                    }
+                                    None => {
+                                        let (g1, g2) = if hit.source == "Modrinth" {
+                                            (
+                                                Color32::from_rgb(84, 220, 160),
+                                                Color32::from_rgb(28, 150, 110),
+                                            )
+                                        } else {
+                                            (
+                                                Color32::from_rgb(255, 158, 88),
+                                                Color32::from_rgb(226, 84, 32),
+                                            )
+                                        };
+                                        theme::paint_gradient_rounded(p, tile, 12.0, g1, g2);
+                                        let letter = hit
+                                            .title
+                                            .chars()
+                                            .next()
+                                            .map(|c| c.to_uppercase().to_string())
+                                            .unwrap_or_else(|| "?".into());
+                                        p.text(
+                                            tile.center(),
+                                            Align2::CENTER_CENTER,
+                                            &letter,
+                                            theme::bold(19.0),
+                                            Color32::WHITE,
+                                        );
+                                    }
+                                }
+                                ui.add_space(2.0);
+                                ui.vertical(|ui| {
+                                    ui.set_width((inner_w - 46.0 - 114.0 - 16.0).max(150.0));
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.label(
+                                            RichText::new(&hit.title)
+                                                .font(theme::semi(15.5))
+                                                .color(text),
+                                        );
+                                        let src_col = if hit.source == "Modrinth" {
+                                            self.ok_col()
+                                        } else {
+                                            self.warn_col()
+                                        };
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} · {} downloads",
+                                                hit.source,
+                                                mods::count_label(hit.downloads)
+                                            ))
+                                            .font(theme::semi(11.0))
+                                            .color(src_col),
+                                        );
+                                        if !hit.author.is_empty() {
+                                            ui.label(
+                                                RichText::new(format!("· by {}", hit.author))
+                                                    .size(11.5)
+                                                    .color(faint),
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(2.0);
+                                    let desc: String = if hit.description.chars().count() > 220 {
+                                        format!(
+                                            "{}...",
+                                            hit.description.chars().take(220).collect::<String>()
+                                        )
+                                    } else {
+                                        hit.description.clone()
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(desc).size(12.5).color(dim),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let st = theme::ButtonStyle {
+                                        top: self.accent_hi(),
+                                        bottom: acc,
+                                        text: theme::text_on(acc),
+                                        radius: 10.0,
+                                        height: 36.0,
+                                        width: 96.0,
+                                        glow: false,
+                                    };
+                                    if theme::gradient_button(
+                                        ui,
+                                        "Install",
+                                        self.busy.is_none(),
+                                        &st,
+                                        self.card_bg2(),
+                                        faint,
+                                    )
+                                    .clicked()
+                                    {
+                                        install = Some(i);
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
+                if let Some(i) = install {
+                    if let Some(hit) = self.results.get(i).cloned() {
+                        self.open_version_picker(ctx, hit);
+                    }
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(
+                        "Fabric only · Modrinth .mrpack and CurseForge pack zips (via api.curse.tools mirror) · active pack overrides the Java launch version and loader",
+                    )
+                    .font(theme::semi(11.0))
+                    .color(faint),
                 );
             });
     }
@@ -1681,11 +2310,17 @@ impl PyreApp {
         let err = self.err_col();
         let can_install = !loading && error.is_none() && selected.is_some() && self.busy.is_none();
 
-        let target = match (&loader, mc_version.is_empty()) {
-            (Some(_), false) => format!("Minecraft {mc_version} · Fabric loader"),
-            (Some(_), true) => "Any Minecraft version · Fabric loader".to_string(),
-            (None, false) => format!("Minecraft {mc_version}"),
-            (None, true) => "Any Minecraft version".to_string(),
+        let target = if hit.project_type == "modpack" {
+            "any Minecraft version (the pack pins Fabric)".to_string()
+        } else if hit.source == "Bedrock" || hit.project_type == "bedrock" {
+            "any Bedrock Edition platform".to_string()
+        } else {
+            match (&loader, mc_version.is_empty()) {
+                (Some(_), false) => format!("Minecraft {mc_version} · Fabric loader"),
+                (Some(_), true) => "Any Minecraft version · Fabric loader".to_string(),
+                (None, false) => format!("Minecraft {mc_version}"),
+                (None, true) => "Any Minecraft version".to_string(),
+            }
         };
 
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -1722,6 +2357,10 @@ impl PyreApp {
                                 "Horizon" => (
                                     Color32::from_rgb(150, 132, 255),
                                     Color32::from_rgb(84, 62, 220),
+                                ),
+                                "Bedrock" => (
+                                    Color32::from_rgb(72, 214, 180),
+                                    Color32::from_rgb(26, 140, 128),
                                 ),
                                 _ => (
                                     Color32::from_rgb(255, 158, 88),

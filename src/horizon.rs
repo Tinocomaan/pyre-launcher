@@ -766,6 +766,108 @@ fn manifest_is_pinned(pins: &Pins, manifest: &Value) -> bool {
         && same("server", &pins.server_sha1)
 }
 
+/// Whether `path` exists as a regular file with the expected size (when Mojang lists one).
+fn sized_file_ok(path: &Path, info: &Value) -> bool {
+    let Ok(md) = fs::metadata(path) else {
+        return false;
+    };
+    if !md.is_file() {
+        return false;
+    }
+    match info["size"].as_u64() {
+        Some(want) if want > 0 => md.len() == want,
+        _ => md.len() > 0,
+    }
+}
+
+/// Full check that `dir` holds everything `horizon-prepare` reads: the pinned version
+/// file and client jar, every allowed library / native, the asset index and every
+/// asset object it lists. A partially downloaded copy must not count as ready,
+/// otherwise the preparer fails later on a missing object and the files are never
+/// repaired.
+fn game_files_complete(dir: &Path, pins: &Pins) -> bool {
+    if !has_game(dir, pins) {
+        return false;
+    }
+    let Ok(manifest) = version_json(dir, pins) else {
+        return false;
+    };
+    if !manifest_is_pinned(pins, &manifest) {
+        return false;
+    }
+    let os = os_name();
+    let Some(libraries) = manifest["libraries"].as_array() else {
+        return false;
+    };
+    for library in libraries.iter().filter(|l| allowed(l, os)) {
+        let native = native_classifier(library, os)
+            .map(|key| &library["downloads"]["classifiers"][key.as_str()]);
+        for artifact in [Some(&library["downloads"]["artifact"]), native]
+            .into_iter()
+            .flatten()
+            .filter(|a| !a.is_null())
+        {
+            let Some(rel) = text(artifact, "path").ok().and_then(|p| relative(&p).ok()) else {
+                return false;
+            };
+            if !sized_file_ok(&dir.join("libraries").join(rel), artifact) {
+                return false;
+            }
+        }
+    }
+    let index_ref = &manifest["assetIndex"];
+    let Some(index_id) = index_ref["id"].as_str() else {
+        return false;
+    };
+    let Some(index_sha1) = index_ref["sha1"].as_str() else {
+        return false;
+    };
+    let Ok(index_rel) = relative(&format!("{index_id}.json")) else {
+        return false;
+    };
+    let index_path = dir.join("assets/indexes").join(index_rel);
+    if !sha1_matches(&index_path, index_sha1) {
+        return false;
+    }
+    let Ok(bytes) = fs::read(&index_path) else {
+        return false;
+    };
+    let Ok(index) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let Some(objects) = index["objects"].as_object() else {
+        return false;
+    };
+    for object in objects.values() {
+        let Some(hash) = object["hash"].as_str() else {
+            return false;
+        };
+        if hash.len() < 2 {
+            return false;
+        }
+        let want = object["size"].as_u64().unwrap_or(0);
+        let path = dir
+            .join("assets/objects")
+            .join(&hash[..2])
+            .join(hash);
+        let Ok(meta) = fs::metadata(&path) else {
+            return false;
+        };
+        if !meta.is_file() || (want > 0 && meta.len() != want) {
+            return false;
+        }
+    }
+    let logging = &manifest["logging"]["client"]["file"];
+    if !logging.is_null() {
+        if let Some(rel) = text(logging, "id").ok().and_then(|p| relative(&p).ok()) {
+            if !sized_file_ok(&dir.join("assets/log_configs").join(rel), logging) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Whether Horizon's preparer knows the asset index `manifest` names.
 fn asset_index_known(pins: &Pins, manifest: &Value) -> bool {
     manifest["assetIndex"]["sha1"]
@@ -1401,30 +1503,36 @@ pub fn ensure_prepared(
     }
     let pins = build.pins()?;
     let own = horizon_root.join("minecraft");
-    let official = official_minecraft_dir().filter(|d| has_game(d, &pins));
-    let minecraft = if has_game(&own, &pins) {
-        own.clone()
+    let official = official_minecraft_dir().filter(|d| game_files_complete(d, &pins));
+    let (minecraft, freshly_downloaded) = if game_files_complete(&own, &pins) {
+        (own.clone(), false)
     } else if let Some(official) = official {
         ctx.log(format!(
             "Using Minecraft {} files from {}",
             pins.version,
             official.display()
         ));
-        official
+        (official, false)
     } else if allow_download {
+        ctx.status(format!(
+            "Downloading Minecraft {} files from Mojang",
+            pins.version
+        ));
         download_game(agent, &pins, &own, ctx, 0.02, 0.28)?;
-        own.clone()
+        (own.clone(), true)
     } else {
         return Err(missing_game_message(&pins));
     };
     let from_official = minecraft != own;
     match prepare_from(agent, build, &pins, &minecraft, horizon_root, ctx, 0.3, 0.97) {
         Ok(()) => Ok(()),
-        // The official launcher's folder may lack some libraries or sounds: download a full
-        // copy from Mojang (signed-in accounts only) and try once more.
-        Err(e) if from_official && allow_download => {
+        // The local copy or the official launcher's folder may lack some libraries,
+        // assets or sounds: complete our own copy from Mojang (signed-in accounts only)
+        // and try once more.
+        Err(e) if allow_download && !freshly_downloaded => {
             ctx.log(format!(
-                "Preparing from the official launcher's folder failed ({e}); downloading a full copy from Mojang."
+                "Preparing Horizon's resources failed ({e}); repairing Pyre's Minecraft {} files from Mojang.",
+                pins.version
             ));
             download_game(agent, &pins, &own, ctx, 0.02, 0.28)?;
             prepare_from(agent, build, &pins, &own, horizon_root, ctx, 0.3, 0.97)
@@ -2228,6 +2336,61 @@ mod tests {
         fs::create_dir_all(&resources).unwrap();
         fs::write(resources.join("horizon-resources.json"), b"{}").unwrap();
         assert!(is_prepared(&build));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incomplete_asset_objects_do_not_count_as_game_files() {
+        use sha1::Digest as _;
+        let sha1_hex = |b: &[u8]| {
+            let mut h = Sha1::new();
+            h.update(b);
+            hex::encode(h.finalize())
+        };
+        let root = std::env::temp_dir().join(format!(
+            "pyre-horizon-complete-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let v = "26.3";
+        let client = b"client-jar";
+        let server = b"server-jar";
+        let index_bytes = br#"{"objects":{"a":{"hash":"8dd6dc9f77b4236bbc6756414783f1b2cfa792f0","size":3}}}"#;
+        let index_sha = sha1_hex(index_bytes);
+        let manifest = serde_json::json!({
+            "id": v,
+            "downloads": {
+                "client": {"sha1": sha1_hex(client)},
+                "server": {"sha1": sha1_hex(server)}
+            },
+            "assetIndex": {"id": "26", "sha1": index_sha},
+            "libraries": []
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let dir = root.join("minecraft");
+        let versions = dir.join("versions").join(v);
+        fs::create_dir_all(&versions).unwrap();
+        fs::write(versions.join(format!("{v}.jar")), client).unwrap();
+        fs::write(versions.join(format!("{v}.json")), &manifest_bytes).unwrap();
+        let indexes = dir.join("assets/indexes");
+        fs::create_dir_all(&indexes).unwrap();
+        fs::write(indexes.join("26.json"), index_bytes).unwrap();
+        let pins = Pins {
+            version: v.into(),
+            manifest_sha1s: vec![sha1_hex(&manifest_bytes)],
+            asset_index_sha1s: vec![],
+            client_sha1: sha1_hex(client),
+            server_sha1: sha1_hex(server),
+            java_major: 25,
+        };
+        assert!(has_game(&dir, &pins));
+        assert!(!game_files_complete(&dir, &pins));
+        let object = dir.join("assets/objects/8d/8dd6dc9f77b4236bbc6756414783f1b2cfa792f0");
+        fs::create_dir_all(object.parent().unwrap()).unwrap();
+        fs::write(&object, b"abc").unwrap();
+        assert!(game_files_complete(&dir, &pins));
+        fs::write(&object, b"ab").unwrap();
+        assert!(!game_files_complete(&dir, &pins));
         let _ = fs::remove_dir_all(&root);
     }
 }

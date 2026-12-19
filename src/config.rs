@@ -96,6 +96,14 @@ pub struct Config {
     /// Horizon build for "Rust Edition": empty means the latest nightly; otherwise a pinned
     /// version such as "v0.2.97" or an installed nightly such as "nightly-2026-12-13-7ec3f5b".
     pub horizon_version: String,
+    /// Check GitHub releases for a newer Pyre on startup.
+    pub auto_update_check: bool,
+    /// Installed modpack id used by Java launches; empty means the default `java` instance.
+    pub active_modpack: String,
+    /// Show Pyre's activity in Discord Rich Presence (local Discord IPC).
+    pub discord_rpc: bool,
+    /// Discord application id used for Rich Presence. Empty disables the IPC handshake.
+    pub discord_client_id: String,
 }
 
 impl Default for Config {
@@ -135,6 +143,10 @@ impl Default for Config {
             open_overlay_on_start: false,
             cinnabar_channel: "beta".to_string(),
             horizon_version: String::new(),
+            auto_update_check: true,
+            active_modpack: String::new(),
+            discord_rpc: true,
+            discord_client_id: std::env::var("PYRE_DISCORD_CLIENT_ID").unwrap_or_default(),
         }
     }
 }
@@ -198,6 +210,22 @@ impl Paths {
     pub fn horizon_home(&self) -> PathBuf {
         self.horizon_root().join("home")
     }
+    /// Modpack instances live under `instances/packs/`.
+    pub fn packs_root(&self) -> PathBuf {
+        self.instances().join("packs")
+    }
+    /// Root for Bedrock store content (game 78022).
+    pub fn bedrock_root(&self) -> PathBuf {
+        self.root.join("bedrock")
+    }
+    /// Downloaded Bedrock `.mcaddon` / `.mcpack` / `.mcworld` packages.
+    pub fn bedrock_library(&self) -> PathBuf {
+        self.bedrock_root().join("addons")
+    }
+    /// Downloaded launcher updates and their swap helpers.
+    pub fn updates_dir(&self) -> PathBuf {
+        self.cache_dir().join("updates")
+    }
 
     pub fn ensure(&self) {
         for dir in [
@@ -210,6 +238,9 @@ impl Paths {
             self.instances(),
             self.logs(),
             self.instance("java"),
+            self.packs_root(),
+            self.bedrock_library(),
+            self.updates_dir(),
         ] {
             let _ = fs::create_dir_all(dir);
         }

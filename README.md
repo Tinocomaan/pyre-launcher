@@ -10,6 +10,8 @@ Runs on Windows 10/11 and on macOS 10.15+ (universal app bundle: Intel x86_64 + 
 
 `Pyre.exe` in this folder (release build, no console window, artwork + icon + fonts embedded — including the Windows icon resource, so Explorer and the taskbar show the Pyre art).
 
+Release assets use generic names on every computer: `Pyre-<version>-windows-x64.exe`, `Pyre-<version>-macos-universal.zip`, `Pyre-<version>-macos-universal.dmg` and `SHA256SUMS.txt`.
+
 On macOS, `bash macos/build-app.sh` produces `dist/Pyre.app`, `dist/Pyre-<version>-macos-universal.zip` and `dist/Pyre-<version>-macos-universal.dmg`.
 
 ## Build & run
@@ -17,10 +19,9 @@ On macOS, `bash macos/build-app.sh` produces `dist/Pyre.app`, `dist/Pyre-<versio
 ### Windows
 
 ```powershell
-cd "%USERPROFILE%\Downloads\mc client"
-&& cargo build --release
+cd path\to\pyre-launcher
+cargo build --release
 # -> target\release\pyre.exe (self-contained single file)
-
 ```
 
 Requirements:
@@ -36,7 +37,7 @@ bash macos/build-app.sh          # add --locked to pin Cargo.lock
 # -> dist/Pyre.app, dist/Pyre-<version>-macos-universal.zip, dist/Pyre-<version>-macos-universal.dmg
 ```
 
-`macos/build-app.sh` builds both Rust targets (`x86_64-apple-darwin` with `MACOSX_DEPLOYMENT_TARGET=10.15`, `aarch64-apple-darwin` with `11.0`), merges them with `lipo` into `dist/Pyre.app/Contents/MacOS/pyre`, writes `Info.plist` from `macos/Info.plist` plus `Contents/Resources/Pyre.icns` from `assets/icon.icns`, ad-hoc signs the bundle with `codesign`, and packages a zip (`ditto`) and a drag-to-Applications DMG (`hdiutil`). `LSMinimumSystemVersion` is `10.15.0`: Intel Macs on macOS 10.15+ run the x86_64 slice, Apple silicon Macs run the arm64 slice. For a quick development run without a bundle, `cargo run --release` also works. `.github/workflows/macos.yml` runs the tests and publishes the universal zip/DMG from a macOS runner.
+`macos/build-app.sh` builds both Rust targets (`x86_64-apple-darwin` with `MACOSX_DEPLOYMENT_TARGET=10.15`, `aarch64-apple-darwin` with `11.0`), merges them with `lipo` into `dist/Pyre.app/Contents/MacOS/pyre`, writes `Info.plist` from `macos/Info.plist` plus `Contents/Resources/Pyre.icns` from `assets/icon.icns`, ad-hoc signs the bundle with `codesign`, and packages a zip (`ditto`) and a drag-to-Applications DMG (`hdiutil`). `LSMinimumSystemVersion` is `10.15.0`: Intel Macs on macOS 10.15+ run the x86_64 slice, Apple silicon Macs run the arm64 slice. For a quick development run without a bundle, `cargo run --release` also works. `.github/workflows/macos.yml` is the CI workflow: it runs the tests on macOS and Windows, builds the universal macOS zip/DMG and `Pyre-<version>-windows-x64.exe`, and on a `v*` tag publishes all of them plus `SHA256SUMS.txt` to GitHub Releases.
 
 macOS requirements:
 - macOS with Xcode Command Line Tools (`lipo`, `codesign`, `ditto`, `hdiutil`, `iconutil`); Rust targets `x86_64-apple-darwin` and `aarch64-apple-darwin` (added automatically by `build-app.sh` via `rustup target add`)
@@ -78,7 +79,11 @@ Cinnabar is licensed under PolyForm Noncommercial 1.0.0; Pyre only downloads off
 ## Features
 
 - **In-game overlay (Right Shift)** — press Right Shift to toggle a separate frameless, transparent, always-on-top overlay window that floats above windowed or borderless Minecraft (like a client HUD panel). It has HUD tiles (heap, GC, render distance, FPS cap, mod count, clickable profile switcher), drag-to-move anywhere on its background, and live controls: RAM heap, GC preset, render/simulation distance, FPS cap, particles, graphics fast, entity shadows, VSync, AlwaysPreTouch, string dedup, dark theme, compact layout, custom resolution, UI scale, accent colors, and Install FPS Pack. Close with Right Shift, Esc, the Close button, or "Back to game". Exclusive fullscreen can't be covered by any normal window — use windowed or borderless mode. Settings save live and apply on the next launch.
-- **Mods / Resource Packs / Shaders tabs** — search and one-click install into the Java profile instance.
+- **Discord Rich Presence (optional, off until an Application ID is set)** — Settings -> Discord Rich Presence toggles it and stores a Discord Application ID (or read `PYRE_DISCORD_CLIENT_ID` from the environment). Pyre connects only to Discord's local IPC socket (named pipe on Windows, Unix socket on macOS) and publishes the selected edition, current tab or launch job, active modpack and elapsed time. It reconnects automatically whenever Discord starts. Create any Discord application at https://discord.com/developers/applications, copy its numeric Application ID into Pyre (no bot or token needed).
+- **In-app updates (Windows + macOS)** Settings -> Launcher Updates (and the nav-bar **Update x.y.z** pill when a release is newer) checks GitHub Releases on startup, downloads `Pyre-<version>-windows-x64.exe` or `Pyre-<version>-macos-universal.zip`, verifies it against the release's `SHA256SUMS.txt`, then runs a detached helper that swaps `Pyre.exe` or `Pyre.app` in place after Pyre exits and relaunches it. No reinstall needed; turn startup checks off or trigger **Check now** / **Update & restart** manually in Settings.
+- **Bedrock Store** — a dedicated tab backed by CurseForge's Minecraft Bedrock catalog (game id 78022) through the keyless public `api.curse.tools` mirror. Class selector: Add-ons, Texture Packs, Maps, Skins, Scripts. Packages (`.mcaddon`, `.mcpack`, `.mcworld`, ...) save into `<Pyre data>/bedrock/addons/`; press **Open** on a library file to hand it to Minecraft's own importer.
+- **Modpacks (Fabric)** — dedicated **Packs** tab: search Modrinth `.mrpack` and CurseForge modpacks (both keyless), or import a local `.mrpack` / CurseForge pack `.zip` by path or drag-and-drop onto the window. Each pack installs into its own instance under `instances/packs/<id>/` with `pack.json`; pressing **Use this pack** makes Java launches and content installs use that pack's exact Minecraft version and Fabric loader. Forge, NeoForge and Quilt packs are rejected up front.
+- **Mods / Resource Packs / Shaders tabs** — search and one-click install into the active Java instance.
   - **Modrinth**: keyless, Fabric-filtered by your selected Minecraft version; required dependencies resolved automatically (depth <= 3).
   - **CurseForge**: needs a free API key from https://console.curseforge.com/ pasted into Settings -> Mod & Pack Sources. Class IDs: 6 mods, 12 resource packs, 6552 shaders; Fabric loader filter.
 - **FPS pack** (auto-install on first Fabric launch, or manual via "Install FPS Pack"): Sodium, Lithium, FerriteCore, ImmediatelyFast, EntityCulling, Krypton, Dynamic FPS, Fabric API.
@@ -86,15 +91,18 @@ Cinnabar is licensed under PolyForm Noncommercial 1.0.0; Pyre only downloads off
 - **`options.txt` merging**: render distance, simulation distance, max FPS, particles, graphics, entity shadows, VSync, fullscreen, custom resolution — merged into existing options, preserving your other settings.
 - **Microsoft account sign-in** (optional): device-code OAuth flow, Xbox Live -> XSTS -> Minecraft services exchange, refresh token persisted locally in `<Pyre data>/config.json`. Used by Java Edition online play and by Horizon (online servers + fetching Minecraft 26.3 files from Mojang). Offline mode works with a local name.
 - **Performance**: all downloads are atomic and hash-checked, parallel library/asset downloads, and a full Java launch pipeline (libraries, natives extraction, classpath, arg-file support, asset index + objects). On macOS native extraction keeps `.dylib` / `.jnilib` (skips `.dll` / `.so`), Java launches get `-XstartOnFirstThread`, and JDKs are found in system, Homebrew, SDKMAN and user bundle folders.
-- **Zero ads, zero telemetry** — Pyre only talks to: Mojang, Fabric Meta, Modrinth, CurseForge (only if you add a key), Microsoft/Xbox endpoints (only when you sign in), and GitHub (only for Horizon and Cinnabar releases and checksums).
+- **Zero ads, zero telemetry** — Pyre only talks to: Mojang, Fabric Meta, Modrinth, CurseForge (with your key) and the keyless `api.curse.tools` mirror (Bedrock Store + keyless modpack index), Microsoft/Xbox endpoints (only when you sign in), and GitHub (Horizon/Cinnabar releases, checksums, and Pyre launcher updates).
 - Logs tab with copy/clear, file logging to `<Pyre data>/logs/pyre.log`.
 
 ## Data location
 
 `<Pyre data>` is `%APPDATA%\Pyre\` on Windows and `~/Library/Application Support/Pyre/` on macOS.
 
-- `config.json` — all settings (auto-saved)
-- `instances/java/` — Java Edition instance (mods, resourcepacks, shaderpacks, options.txt)
+- `config.json` — all settings (auto-saved; includes `auto_update_check` and `active_modpack`)
+- `instances/java/` — default Java Edition instance (mods, resourcepacks, shaderpacks, options.txt)
+- `instances/packs/<id>/` — each installed Fabric modpack instance (mods, resourcepacks, shaderpacks, saves, `pack.json` storing the pinned Minecraft version + Fabric loader)
+- `bedrock/addons/` — downloaded Bedrock Store packages (`.mcaddon`, `.mcpack`, `.mcworld`, ...)
+- `cache/updates/` — temporary launcher update downloads and swap helper scripts (cleaned up after relaunch)
 - `versions/`, `libraries/`, `assets/`, `natives/`, `cache/` — shared Java game data
 - `horizon/versions/` — installed Horizon builds: nightlies and pinned tagged releases (newest two plus the pinned build kept); `horizon/minecraft/`, `horizon/server-jars/`, `horizon/runtime/` (on macOS Java 25 ends up in `runtime/<component>/mac-os[-arm64]/…/jre.bundle/Contents/Home`), `horizon/home/` (game folder: saves, options, logs, crash reports)
 - `cache/cinnabar/` — temporary MSI/DMG download (deleted after install)
@@ -115,13 +123,17 @@ Other locations:
 
 - `src/main.rs` — entry point, eframe window, app icon, window sizing
 - `src/app.rs` — app state, events, background jobs, Java launch pipeline, Horizon/Cinnabar launch orchestration (`launch_horizon`, `launch_cinnabar`, `monitor_horizon`), theming, macOS `open` for folders and the Accessibility-safe Right Shift monitor
-- `src/horizon.rs` — Horizon install/verify (Ed25519 + SHA-256), platform archives (Windows x64/arm64, macOS arm64/x64), unpack with executable bits, `research-lock.json` pins, Mojang 26.3/Java download (macOS `jre.bundle/Contents/Home`, symlinks, executable bits), `horizon-prepare` runner, Launch API + session stdin
+- `src/horizon.rs` — Horizon install/verify (Ed25519 + SHA-256), platform archives (Windows x64/arm64, macOS arm64/x64), unpack with executable bits, `research-lock.json` pins, Mojang 26.3/Java download with full asset/library/index completeness checks and automatic repair of partial copies (macOS `jre.bundle/Contents/Home`, symlinks, executable bits), `horizon-prepare` runner, Launch API + session stdin
 - `src/cinnabar.rs` — Cinnabar detection and install (Windows MSI, macOS DMG → `~/Applications/Cinnabar.app`), channel lookup, version query, launch
 - `src/rust_common.rs` — shared GitHub release model, SHA-256 sums, verified downloads, `Ctx` progress callbacks, quiet child processes
 - `src/theme.rs` — bundled fonts, textures, gradients, rounded image masking, painted pills/buttons
-- `src/ui.rs` — top nav, status bar, Play tab (hero, edition cards, launch/account/tips), Mods/Packs/Shaders tabs
-- `src/ui_settings.rs` — Settings (including Cinnabar channel), Logs, in-game overlay viewport, auth modal, error toast
-- `src/config.rs` — config schema, GC/loader enums, paths (`horizon_root`, `horizon_home`)
+- `src/ui.rs` — top nav (with update pill), status bar, Play tab (hero, edition cards, launch/account/tips), Mods/Packs/Shaders/Modpacks/Bedrock tabs, version picker
+- `src/ui_settings.rs` — Settings (including Cinnabar channel and Launcher Updates), Logs, in-game overlay viewport, auth modal, error toast
+- `src/config.rs` — config schema, GC/loader enums, paths (`horizon_root`, `horizon_home`, `packs_root`, `bedrock_library`, `updates_dir`)
+- `src/updater.rs` — GitHub Releases update check, OS asset selection, SHA-256 verification, detached in-place swap helper (Windows exe + macOS `.app`)
+- `src/cf.rs`, `src/bedrock_store.rs` — keyless CurseForge mirror client and the Bedrock Store catalog/library
+- `src/modpacks.rs` — `.mrpack` / CurseForge modpack parsing, dependency downloads, atomic instance staging, local import, keyless CurseForge modpack search/versions
+- `src/discord_rpc.rs` — zero-dependency Discord IPC client (pipe/socket discovery, handshake, `SET_ACTIVITY` frames, reconnect loop) for Rich Presence
 - `src/net.rs` — HTTP agent, atomic downloads, parallel downloads
 - `src/perf.rs` — JVM argument builder, FPS pack list, options.txt merge
 - `src/auth.rs` — offline session, Microsoft device-code auth + refresh
@@ -130,5 +142,5 @@ Other locations:
 - `src/mc.rs` — Mojang manifest, Fabric Meta install, Java detection (Windows and macOS), full Java launch pipeline, Bedrock launch (Windows only)
 - `build.rs` — embeds `assets/icon.ico` and version metadata into `Pyre.exe` (Windows targets only)
 - `macos/` — `Info.plist` (`com.pyre.launcher`, `LSMinimumSystemVersion` 10.15.0) and `build-app.sh` (universal app bundle, ad-hoc signing, zip + DMG)
-- `.github/workflows/macos.yml` — macOS CI: tests, universal bundle build, artifact upload
+- `.github/workflows/macos.yml` — CI: tests on macOS + Windows, universal mac zip/DMG and Windows x64 exe builds, tag-triggered GitHub Release with generic asset names and `SHA256SUMS.txt`
 - `assets/` — generated hero art, icon (`icon.png`, `icon.ico`, `icon.icns`), bundled fonts; `tools/gen-art.ps1` regenerates the art, `tools/make-icns.ps1` regenerates `icon.icns`

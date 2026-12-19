@@ -1,8 +1,9 @@
-name: macOS
+name: CI
 
 on:
   push:
     branches: [main, master]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -10,7 +11,7 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  macos:
     name: Universal Pyre.app (macOS)
     runs-on: macos-15-intel
     steps:
@@ -37,8 +38,66 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Pyre-macos-universal
+          name: pyre-macos
           path: |
             dist/Pyre-*-macos-universal.zip
             dist/Pyre-*-macos-universal.dmg
           if-no-files-found: error
+
+  windows:
+    name: Pyre.exe (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unit tests
+        run: cargo test --locked
+
+      - name: Build release executable
+        run: cargo build --release --locked
+
+      - name: Package release asset
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/pyre.exe "dist/Pyre-$version-windows-x64.exe"
+          Get-Item "dist/Pyre-$version-windows-x64.exe" | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pyre-windows
+          path: dist/Pyre-*-windows-x64.exe
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release
+        run: |
+          ls -l
+          sha256sum *.exe *.zip *.dmg > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release/*.exe
+            release/*.zip
+            release/*.dmg
+            release/SHA256SUMS.txt

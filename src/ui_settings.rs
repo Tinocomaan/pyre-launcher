@@ -1,7 +1,8 @@
-use crate::app::{Profile, PyreApp, Tab};
+use crate::app::{Profile, PyreApp, Tab, UpdateState};
 use crate::config::{Config, GcPreset, Loader};
 use crate::perf;
 use crate::theme;
+use crate::updater;
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Frame, Layout, Margin, Pos2, Rect, RichText, Rounding,
     ScrollArea, Sense, Stroke, Ui, Vec2,
@@ -289,11 +290,14 @@ impl PyreApp {
                                         self.install_fps_pack_action(ctx);
                                     }
                                     if ui.button(RichText::new("Write options.txt now").size(13.0)).clicked() {
-                                        let d = self.paths.instance("java");
+                                        let d = self.paths.instance(&self.java_instance());
                                         if let Err(e) = perf::apply_options_txt(&d, &self.cfg) {
                                             self.error = Some(e);
                                         } else {
-                                            self.status = "Performance options merged into the Java instance.".into();
+                                            self.status = format!(
+                                                "Performance options merged into instance {}.",
+                                                self.java_instance()
+                                            );
                                         }
                                     }
                                 });
@@ -388,6 +392,243 @@ impl PyreApp {
                                         .size(11.5)
                                         .color(faint),
                                 );
+                                ui.add_space(8.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("Bedrock Store — CurseForge's Minecraft Bedrock catalog (add-ons, texture packs, maps, skins, scripts) through the keyless api.curse.tools mirror; packages save to Pyre's Bedrock library. Modpacks — Modrinth .mrpack and CurseForge pack zips, searched keylessly and installed as Fabric-only instances; Forge, NeoForge and Quilt packs are rejected.")
+                                            .size(11.5)
+                                            .color(faint),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+
+                            // ---------------- Updates ----------------
+                            section(ui, "LAUNCHER UPDATES", acc, card, stroke, |ui| {
+                                let cur = updater::current_version().to_string();
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.label(
+                                        RichText::new(format!("Pyre v{cur}"))
+                                            .font(theme::semi(14.0))
+                                            .color(text),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} build · updates replace the installed app in place and restart Pyre",
+                                            if cfg!(target_os = "macos") { "macOS universal" } else { "Windows x64" }
+                                        ))
+                                        .size(12.0)
+                                        .color(dim),
+                                    );
+                                });
+                                ui.add_space(3.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("Checks GitHub Releases for this OS, downloads the release asset over HTTPS, verifies its SHA-256 against the release's SHA256SUMS.txt, then stages a helper that swaps the executable (Windows) or Pyre.app bundle (macOS) after Pyre exits and relaunches it.")
+                                            .size(11.5)
+                                            .color(faint),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(6.0);
+                                ui.checkbox(
+                                    &mut self.cfg.auto_update_check,
+                                    "Check for launcher updates on startup",
+                                );
+
+                                let state = self.update_state.clone();
+                                let busy_checking = matches!(
+                                    state,
+                                    UpdateState::Checking | UpdateState::Downloading { .. }
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                                    if ui
+                                        .add_enabled(
+                                            !busy_checking && self.busy.is_none(),
+                                            egui::Button::new(
+                                                RichText::new("Check now").font(theme::semi(13.0)),
+                                            )
+                                            .min_size(Vec2::new(110.0, 34.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.check_updates(ctx);
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Open releases page").size(13.0),
+                                            )
+                                            .min_size(Vec2::new(150.0, 34.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        open_url(&format!(
+                                            "https://github.com/{}/releases/latest",
+                                            updater::REPO
+                                        ));
+                                    }
+                                    match &state {
+                                        UpdateState::Checking => {
+                                            ui.spinner();
+                                            ui.label(
+                                                RichText::new("Checking GitHub Releases...")
+                                                    .size(12.5)
+                                                    .color(dim),
+                                            );
+                                        }
+                                        UpdateState::UpToDate(v) => {
+                                            ui.label(
+                                                RichText::new(format!("You're on the latest version ({v})."))
+                                                    .size(12.5)
+                                                    .color(self.ok_col()),
+                                            );
+                                        }
+                                        UpdateState::Error(e) => {
+                                            ui.label(
+                                                RichText::new(format!("Update check failed: {e}"))
+                                                    .size(12.5)
+                                                    .color(self.warn_col()),
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+                                });
+
+                                if let Some(info) = state.available().cloned() {
+                                    ui.add_space(8.0);
+                                    Frame::none()
+                                        .fill(theme::with_alpha(acc, 22))
+                                        .stroke(Stroke::new(1.0_f32, theme::with_alpha(acc, 130)))
+                                        .rounding(Rounding::same(12.0))
+                                        .inner_margin(Margin::same(12.0))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Pyre {} is available — {} ({:.1} MB)",
+                                                    info.version,
+                                                    info.asset_name,
+                                                    info.size as f64 / (1024.0 * 1024.0)
+                                                ))
+                                                .font(theme::semi(13.5))
+                                                .color(text),
+                                            );
+                                            if !info.notes.is_empty() {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&info.notes)
+                                                            .size(11.5)
+                                                            .color(dim),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
+                                            ui.add_space(6.0);
+                                            let st = theme::ButtonStyle {
+                                                top: self.accent_hi(),
+                                                bottom: acc,
+                                                text: theme::text_on(acc),
+                                                radius: 10.0,
+                                                height: 38.0,
+                                                width: 230.0,
+                                                glow: true,
+                                            };
+                                            if theme::gradient_button(
+                                                ui,
+                                                &format!("Update to {} & restart", info.version),
+                                                !busy_checking && self.busy.is_none(),
+                                                &st,
+                                                self.card_bg2(),
+                                                faint,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.begin_update(ctx);
+                                            }
+                                        });
+                                }
+
+                                if let UpdateState::Downloading { version, progress } = &state {
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Downloading Pyre {version} and staging the swap helper..."
+                                        ))
+                                        .size(12.5)
+                                        .color(dim),
+                                    );
+                                    ui.add(
+                                        egui::ProgressBar::new(*progress as f32)
+                                            .show_percentage()
+                                            .desired_width(ui.available_width().min(520.0)),
+                                    );
+                                    ui.label(
+                                        RichText::new("Pyre closes as soon as the helper is ready, swaps the app, and relaunches into the new version.")
+                                            .size(11.5)
+                                            .color(faint),
+                                    );
+                                }
+                                if let UpdateState::Error(e) = &state {
+                                    if self.logs.iter().any(|l| l.contains("[update]")) {
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "Last update attempt: {e}. Pyre keeps running on v{cur}."
+                                                ))
+                                                .size(11.5)
+                                                .color(faint),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                }
+                                if self.relaunching {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new("Update helper is ready — closing Pyre so it can swap the app and relaunch...")
+                                            .size(12.5)
+                                            .color(acc),
+                                    );
+                                }
+                            });
+
+                            // ---------------- Discord Rich Presence ----------------
+                            section(ui, "DISCORD RICH PRESENCE", acc, card, stroke, |ui| {
+                                ui.checkbox(
+                                    &mut self.cfg.discord_rpc,
+                                    "Show Pyre activity in Discord",
+                                );
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("Discord application id").size(13.0));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.cfg.discord_client_id)
+                                            .hint_text("Paste your Discord Application ID")
+                                            .desired_width(300.0)
+                                            .margin(Margin::symmetric(10.0, 7.0)),
+                                    );
+                                    if ui.small_button("Open Discord Developer Portal").clicked() {
+                                        open_url("https://discord.com/developers/applications");
+                                    }
+                                });
+                                ui.add_space(2.0);
+                                let id = self.cfg.discord_client_id.trim();
+                                let valid_id = !id.is_empty() && id.chars().all(|c| c.is_ascii_digit());
+                                let (line, col) = if !self.cfg.discord_rpc {
+                                    ("Off — Pyre does not open Discord's local IPC socket.".to_string(), faint)
+                                } else if id.is_empty() {
+                                    ("Create a Discord application (any name, no bot needed), copy its Application ID here, and keep the Discord desktop app running. You can also set PYRE_DISCORD_CLIENT_ID in the environment.".to_string(), self.warn_col())
+                                } else if !valid_id {
+                                    ("That Application ID has non-digit characters — copy the numeric Application ID from General Information.".to_string(), self.warn_col())
+                                } else {
+                                    ("On — talks only to Discord's local IPC socket (named pipe on Windows, Unix socket on macOS). Shows the selected edition, current tab/launch, active modpack and elapsed time; reconnects when Discord opens.".to_string(), faint)
+                                };
+                                ui.add(egui::Label::new(RichText::new(line).size(11.5).color(col)).wrap());
                             });
 
                             // ---------------- Maintenance ----------------
