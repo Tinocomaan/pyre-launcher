@@ -69,19 +69,58 @@ fn next_nonce() -> String {
     )
 }
 
-/// One IPC frame: 4-byte little-endian payload length followed by JSON bytes.
-fn encode_frame(payload: &str) -> Vec<u8> {
-    let bytes = payload.as_bytes();
-    let mut out = Vec::with_capacity(4 + bytes.len());
-    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(bytes);
+/// One Discord IPC frame: length (LE u32), opcode (LE u32), payload bytes.
+fn encode_frame(op: u32, payload: &[u8]) -> Vec<u8> {
+    let len = 4 + payload.len();
+    let mut out = Vec::with_capacity(4 + len);
+    out.extend_from_slice(&(len as u32).to_le_bytes());
+    out.extend_from_slice(&op.to_le_bytes());
+    out.extend_from_slice(payload);
     out
 }
 
-fn write_frame(conn: &mut dyn ReadWrite, value: &serde_json::Value) -> std::io::Result<()> {
-    let text = value.to_string();
-    conn.write_all(&encode_frame(&text))?;
+fn write_raw_frame(conn: &mut dyn ReadWrite, op: u32, payload: &[u8]) -> std::io::Result<()> {
+    conn.write_all(&encode_frame(op, payload))?;
     conn.flush()
+}
+
+fn write_frame(conn: &mut dyn ReadWrite, op: u32, value: &serde_json::Value) -> std::io::Result<()> {
+    write_raw_frame(conn, op, value.to_string().as_bytes())
+}
+
+fn read_frame(conn: &mut dyn ReadWrite) -> std::io::Result<(u32, Vec<u8>)> {
+    let mut head = [0u8; 4];
+    conn.read_exact(&mut head)?;
+    let len = u32::from_le_bytes(head) as usize;
+    if len < 4 || len > 8 * 1024 * 1024 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "bad Discord IPC frame length",
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    conn.read_exact(&mut buf)?;
+    let op = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    Ok((op, buf[4..].to_vec()))
+}
+
+/// Reads the reply to a command, answering any PING frames Discord sends first.
+fn read_reply(conn: &mut dyn ReadWrite) -> std::io::Result<()> {
+    for _ in 0..8 {
+        let (op, payload) = read_frame(conn)?;
+        match op {
+            3 => write_raw_frame(conn, 4, &payload)?,
+            1 => return Ok(()),
+            2 => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "Discord closed the IPC connection",
+                ))
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -214,7 +253,7 @@ fn worker(rx: mpsc::Receiver<Cmd>) {
             last_attempt = Some(Instant::now());
             if let Some(mut c) = connect() {
                 let handshake = json!({ "v": 1, "client_id": client_id });
-                if write_frame(c.as_mut(), &handshake).is_ok() {
+                if write_frame(c.as_mut(), 0, &handshake).is_ok() && read_reply(c.as_mut()).is_ok() {
                     conn = Some(c);
                     sent_presence = None;
                     sent_client.clear();
@@ -256,7 +295,8 @@ fn send_activity(
     presence: Option<&Presence>,
     started: u64,
 ) -> std::io::Result<()> {
-    write_frame(conn, &activity_payload(presence, started))
+    write_frame(conn, 1, &activity_payload(presence, started))?;
+    read_reply(conn)
 }
 
 #[cfg(test)]
@@ -264,10 +304,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frames_have_little_endian_length_prefix() {
-        let frame = encode_frame(r#"{"v":1}"#);
-        assert_eq!(&frame[..4], &[7, 0, 0, 0]);
-        assert_eq!(&frame[4..], br#"{"v":1}"#);
+    fn frames_have_little_endian_length_and_opcode() {
+        let frame = encode_frame(1, br#"{"v":1}"#);
+        assert_eq!(&frame[..4], &[11, 0, 0, 0]);
+        assert_eq!(&frame[4..8], &[1, 0, 0, 0]);
+        assert_eq!(&frame[8..], br#"{"v":1}"#);
     }
 
     #[test]
