@@ -686,19 +686,24 @@ impl PyreApp {
                             } else {
                                 self.cfg.selected_version.clone()
                             };
+                            let mut picked_version: Option<String> = None;
                             egui::ComboBox::from_id_salt("pyre_version_combo")
                                 .selected_text(current)
                                 .width(118.0)
                                 .height(320.0)
                                 .show_ui(ui, |ui| {
                                     for id in &version_options {
-                                        ui.selectable_value(
-                                            &mut self.cfg.selected_version,
-                                            id.clone(),
-                                            id,
-                                        );
+                                        if ui
+                                            .selectable_label(self.cfg.selected_version == *id, id)
+                                            .clicked()
+                                        {
+                                            picked_version = Some(id.clone());
+                                        }
                                     }
                                 });
+                            if let Some(v) = picked_version {
+                                self.select_java_version(&v);
+                            }
                         }
                     });
                 });
@@ -939,7 +944,7 @@ impl PyreApp {
                                 ),
                             )
                             .on_hover_text(
-                                "Downloads Sodium, Lithium, FerriteCore, ImmediatelyFast, EntityCulling, Krypton, Dynamic FPS and Fabric API from Modrinth into the Java instance mods folder.",
+                                "Downloads Sodium, Lithium, FerriteCore, ImmediatelyFast, EntityCulling, Krypton, Dynamic FPS and Fabric API from Modrinth into the active instance's mods folder.",
                             )
                             .clicked()
                     {
@@ -1426,11 +1431,13 @@ impl PyreApp {
                         let detail = if horizon_mode {
                             "Horizon registry · installs go to Horizon's home folder (horizon-mods/, resourcepacks/, shaderpacks/)"
                         } else if kind == "mod" {
-                            "Fabric loader · saved to the active Java instance"
+                            "Fabric loader · saved to the active instance"
                         } else if kind == "bedrock" {
                             "add-ons, packs, maps, skins and scripts · saved to Pyre's Bedrock library"
+                        } else if kind == "resourcepack" {
+                            "all versions · saved to the active instance and synced across instances"
                         } else {
-                            "all versions · saved to the active Java instance"
+                            "all versions · saved to the active instance"
                         };
                         ui.add_space(2.0);
                         let line = if kind == "bedrock" {
@@ -1842,7 +1849,7 @@ impl PyreApp {
                                 if ui
                                     .small_button(RichText::new("Deactivate").size(12.0))
                                     .on_hover_text(
-                                        "Java launches and installs go back to the default java instance",
+                                        "Java launches and installs go back to the selected Minecraft version's instance",
                                     )
                                     .clicked()
                                 {

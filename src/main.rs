@@ -12,6 +12,7 @@ mod config;
 mod discord_rpc;
 mod horizon;
 mod horizon_store;
+mod instances;
 mod mc;
 mod modpacks;
 mod mods;

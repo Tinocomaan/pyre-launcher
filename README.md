@@ -82,6 +82,7 @@ Cinnabar is licensed under PolyForm Noncommercial 1.0.0; Pyre only downloads off
 - **Discord Rich Presence (optional, off until an Application ID is set)** — Settings -> Discord Rich Presence toggles it and stores a Discord Application ID (or read `PYRE_DISCORD_CLIENT_ID` from the environment). Pyre connects only to Discord's local IPC socket (named pipe on Windows, Unix socket on macOS) and publishes the selected edition, current tab or launch job, active modpack and elapsed time. It reconnects automatically whenever Discord starts. Create any Discord application at https://discord.com/developers/applications, copy its numeric Application ID into Pyre (no bot or token needed).
 - **In-app updates (Windows + macOS)** Settings -> Launcher Updates (and the nav-bar **Update x.y.z** pill when a release is newer) checks GitHub Releases on startup, downloads `Pyre-<version>-windows-x64.exe` or `Pyre-<version>-macos-universal.zip`, verifies it against the release's `SHA256SUMS.txt`, then runs a detached helper that swaps `Pyre.exe` or `Pyre.app` in place after Pyre exits and relaunches it. No reinstall needed; turn startup checks off or trigger **Check now** / **Update & restart** manually in Settings.
 - **Bedrock Store** — a dedicated tab backed by CurseForge's Minecraft Bedrock catalog (game id 78022) through the keyless public `api.curse.tools` mirror. Class selector: Add-ons, Texture Packs, Maps, Skins, Scripts. Packages (`.mcaddon`, `.mcpack`, `.mcworld`, ...) save into `<Pyre data>/bedrock/addons/`; press **Open** on a library file to hand it to Minecraft's own importer.
+- **Per-version Java instances** — every Minecraft version keeps its own folder under `instances/versions/<version>/` (mods, saves, configs, shaderpacks). Switching versions leaves the old version's files intact and creates/seeds the new version's instance. `options.txt`, `servers.dat` and `resourcepacks/` stay synced across all managed Java instances (version instances and modpack instances) through `shared/`, newest edit wins, and deleting a resource pack removes it everywhere. Existing `instances/java/` content is migrated automatically to the selected version's instance on first start.
 - **Modpacks (Fabric)** — dedicated **Packs** tab: search Modrinth `.mrpack` and CurseForge modpacks (both keyless), or import a local `.mrpack` / CurseForge pack `.zip` by path or drag-and-drop onto the window. Each pack installs into its own instance under `instances/packs/<id>/` with `pack.json`; pressing **Use this pack** makes Java launches and content installs use that pack's exact Minecraft version and Fabric loader. Forge, NeoForge and Quilt packs are rejected up front.
 - **Mods / Resource Packs / Shaders tabs** — search and one-click install into the active Java instance.
   - **Modrinth**: keyless, Fabric-filtered by your selected Minecraft version; required dependencies resolved automatically (depth <= 3).
@@ -99,8 +100,9 @@ Cinnabar is licensed under PolyForm Noncommercial 1.0.0; Pyre only downloads off
 `<Pyre data>` is `%APPDATA%\Pyre\` on Windows and `~/Library/Application Support/Pyre/` on macOS.
 
 - `config.json` — all settings (auto-saved; includes `auto_update_check` and `active_modpack`)
-- `instances/java/` — default Java Edition instance (mods, resourcepacks, shaderpacks, options.txt)
+- `instances/versions/<version>/` — per-Minecraft-version Java instances (mods, resourcepacks, shaderpacks, saves, options.txt, servers.dat); old `instances/java/` is migrated automatically
 - `instances/packs/<id>/` — each installed Fabric modpack instance (mods, resourcepacks, shaderpacks, saves, `pack.json` storing the pinned Minecraft version + Fabric loader)
+- `shared/` — shared `options.txt`, `servers.dat` and `resourcepacks/` mirrored across every managed Java instance
 - `bedrock/addons/` — downloaded Bedrock Store packages (`.mcaddon`, `.mcpack`, `.mcworld`, ...)
 - `cache/updates/` — temporary launcher update downloads and swap helper scripts (cleaned up after relaunch)
 - `versions/`, `libraries/`, `assets/`, `natives/`, `cache/` — shared Java game data
@@ -129,7 +131,8 @@ Other locations:
 - `src/theme.rs` — bundled fonts, textures, gradients, rounded image masking, painted pills/buttons
 - `src/ui.rs` — top nav (with update pill), status bar, Play tab (hero, edition cards, launch/account/tips), Mods/Packs/Shaders/Modpacks/Bedrock tabs, version picker
 - `src/ui_settings.rs` — Settings (including Cinnabar channel and Launcher Updates), Logs, in-game overlay viewport, auth modal, error toast
-- `src/config.rs` — config schema, GC/loader enums, paths (`horizon_root`, `horizon_home`, `packs_root`, `bedrock_library`, `updates_dir`)
+- `src/config.rs` — config schema, GC/loader enums, paths (`versions_root`, `version_instance`, `shared_root`, `horizon_root`, `horizon_home`, `packs_root`, `bedrock_library`, `updates_dir`); `PYRE_DATA_DIR` overrides the data folder
+- `src/instances.rs` — per-version instance migration/creation, shared settings/resource-pack sync, resource-pack removal across instances
 - `src/updater.rs` — GitHub Releases update check, OS asset selection, SHA-256 verification, detached in-place swap helper (Windows exe + macOS `.app`)
 - `src/cf.rs`, `src/bedrock_store.rs` — keyless CurseForge mirror client and the Bedrock Store catalog/library
 - `src/modpacks.rs` — `.mrpack` / CurseForge modpack parsing, dependency downloads, atomic instance staging, local import, keyless CurseForge modpack search/versions

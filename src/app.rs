@@ -431,6 +431,7 @@ impl PyreApp {
             discord_last_config: discord_cfg,
             discord_last_presence: None,
         };
+        app.init_java_instances();
         app.sync_discord_presence();
         app.startup_tasks(&ctx);
         if auto_update {
@@ -555,20 +556,25 @@ impl PyreApp {
             Ev::JobDone(_label) => {
                 self.busy = None;
                 self.progress = None;
+                if let Err(e) = crate::instances::sync_java_state(&self.paths) {
+                    self.logs.push(format!("[instances] sync failed: {e}"));
+                }
                 self.refresh_packs();
             }
             Ev::Versions(list) => {
                 self.versions = list;
                 self.versions_loaded = true;
-                if !self.versions.iter().any(|(id, _)| *id == self.cfg.selected_version) {
-                    if let Some((id, _)) = self
-                        .versions
+                let fallback = if self.versions.iter().any(|(id, _)| *id == self.cfg.selected_version) {
+                    None
+                } else {
+                    self.versions
                         .iter()
                         .find(|(_, k)| k == "release")
                         .or_else(|| self.versions.first())
-                    {
-                        self.cfg.selected_version = id.clone();
-                    }
+                        .map(|(id, _)| id.clone())
+                };
+                if let Some(id) = fallback {
+                    self.select_java_version(&id);
                 }
                 if let Some(_kind) = self.tab.content_kind() {
                     if self.results_tab != Some(self.tab) && !self.searching {
@@ -732,6 +738,9 @@ impl PyreApp {
             }
             Ev::PackInstalled(info) => {
                 self.confirm_delete_pack = None;
+                if let Err(e) = crate::instances::sync_java_state(&self.paths) {
+                    self.logs.push(format!("[instances] sync failed: {e}"));
+                }
                 self.refresh_packs();
                 self.logs.push(format!(
                     "Modpack {} {} is ready as instance packs/{}.",
@@ -1359,6 +1368,121 @@ impl PyreApp {
         });
     }
 
+    /// Moves legacy data into a version instance, creates the active version's
+    /// instance and syncs shared settings/resource packs on startup.
+    pub fn init_java_instances(&mut self) {
+        let version = self.cfg.selected_version.trim().to_string();
+        if version.is_empty() {
+            return;
+        }
+        match crate::instances::ensure_version_instance(&self.paths, &version) {
+            Ok(out) => {
+                if out.migrated {
+                    self.logs.push(format!(
+                        "Moved existing Java content into instance {}.",
+                        crate::instances::version_instance_name(&version)
+                    ));
+                } else if out.created {
+                    self.logs.push(format!(
+                        "Created Minecraft {version} instance {} with synced settings and resource packs.",
+                        crate::instances::version_instance_name(&version)
+                    ));
+                }
+            }
+            Err(e) => self.logs.push(format!("[instances] {e}")),
+        }
+        if let Err(e) = crate::instances::sync_java_state(&self.paths) {
+            self.logs.push(format!("[instances] sync failed: {e}"));
+        }
+        if self.cfg.apply_options {
+            let dir = self.paths.version_instance(&version);
+            match perf::apply_options_txt(&dir, &self.cfg) {
+                Ok(()) => {
+                    if let Err(e) = crate::instances::publish_options(&self.paths, &dir) {
+                        self.logs.push(format!("[instances] publish options failed: {e}"));
+                    }
+                }
+                Err(e) => self.logs.push(format!("[instances] options sync failed: {e}")),
+            }
+        }
+    }
+
+    /// Switches the Java version, preserving the old version's files in its own
+    /// instance and creating/seeding the new version's instance.
+    pub fn select_java_version(&mut self, version: &str) {
+        let version = version.trim();
+        if version.is_empty() || version == self.cfg.selected_version.trim() {
+            return;
+        }
+        let old = self.cfg.selected_version.trim().to_string();
+        if !old.is_empty() {
+            if let Err(e) = crate::instances::ensure_version_instance(&self.paths, &old) {
+                self.logs.push(format!("[instances] {e}"));
+            }
+        }
+        if let Err(e) = crate::instances::sync_java_state(&self.paths) {
+            self.logs.push(format!("[instances] sync failed: {e}"));
+        }
+        self.cfg.selected_version = version.to_string();
+        match crate::instances::ensure_version_instance(&self.paths, version) {
+            Ok(out) => {
+                self.error = None;
+                let old_label = if old.is_empty() {
+                    "Previous version".to_string()
+                } else {
+                    format!("Minecraft {old}")
+                };
+                let old_path = if old.is_empty() {
+                    "instances".to_string()
+                } else {
+                    format!("instances/{}", crate::instances::version_instance_name(&old))
+                };
+                if out.created {
+                    self.logs.push(format!(
+                        "{old_label} files stay in {old_path}; created Minecraft {version} instance {} with synced settings and resource packs.",
+                        crate::instances::version_instance_name(version)
+                    ));
+                    self.status = format!(
+                        "Created Minecraft {version} instance with synced settings and resource packs; previous version files stay saved."
+                    );
+                } else if out.migrated {
+                    self.logs.push(format!(
+                        "Moved existing Java content into instance {}.",
+                        crate::instances::version_instance_name(version)
+                    ));
+                    self.status = format!(
+                        "Minecraft {version} uses your existing files in instance {}.",
+                        crate::instances::version_instance_name(version)
+                    );
+                } else {
+                    self.status = format!(
+                        "Minecraft {version} uses instance {}; settings and resource packs stay synced.",
+                        crate::instances::version_instance_name(version)
+                    );
+                }
+                if self.cfg.apply_options {
+                    match perf::apply_options_txt(&out.dir, &self.cfg) {
+                        Ok(()) => {
+                            if let Err(e) = crate::instances::publish_options(&self.paths, &out.dir) {
+                                self.logs.push(format!("[instances] publish options failed: {e}"));
+                            }
+                        }
+                        Err(e) => self.logs.push(format!("[instances] options sync failed: {e}")),
+                    }
+                } else if let Err(e) = crate::instances::sync_java_state(&self.paths) {
+                    self.logs.push(format!("[instances] sync failed: {e}"));
+                }
+            }
+            Err(e) => {
+                self.error = Some(format!(
+                    "Could not prepare instance for Minecraft {version}: {e}"
+                ));
+                self.logs.push(format!("[instances] {e}"));
+            }
+        }
+        self.persist_if_changed();
+    }
+
     pub fn on_launch(&mut self, ctx: &egui::Context) {
         if self.busy.is_some() {
             return;
@@ -1404,8 +1528,22 @@ impl PyreApp {
             return;
         }
         // A selected modpack pins its own Minecraft version and Fabric loader and
-        // runs in its own instance; otherwise launch the default `java` instance.
+        // runs in its own instance; otherwise launch the selected version's instance.
         let pack = modpacks::load_pack(&self.paths, self.cfg.active_modpack.trim());
+        if pack.is_none() {
+            let version = self.cfg.selected_version.trim().to_string();
+            if !version.is_empty() {
+                if let Err(e) = crate::instances::ensure_version_instance(&self.paths, &version) {
+                    self.error = Some(format!(
+                        "Could not prepare instance for Minecraft {version}: {e}"
+                    ));
+                    return;
+                }
+            }
+            if let Err(e) = crate::instances::sync_java_state(&self.paths) {
+                self.logs.push(format!("[instances] sync failed: {e}"));
+            }
+        }
         let launch_mc = match &pack {
             Some(p) => p.mc_version.clone(),
             None => self.cfg.selected_version.clone(),
@@ -1437,6 +1575,7 @@ impl PyreApp {
             } else {
                 rep.status("Resolving version...");
                 let mc_version = cfg.selected_version.clone();
+                crate::instances::ensure_version_instance(&paths, &mc_version)?;
                 let need_fabric = cfg.loader == crate::config::Loader::Fabric;
                 let mut ver_id = mc_version.clone();
                 if need_fabric {
@@ -1444,7 +1583,11 @@ impl PyreApp {
                     ver_id = mc::ensure_fabric(&agent, &paths, &mc_version, &log)?;
                 }
                 allow_fps_pack = need_fabric;
-                ("java".to_string(), mc_version, ver_id)
+                (
+                    crate::instances::version_instance_name(&mc_version),
+                    mc_version,
+                    ver_id,
+                )
             };
             let instance_dir = paths.instance(&instance);
             if allow_fps_pack && cfg.auto_perf_pack {
@@ -1466,6 +1609,11 @@ impl PyreApp {
             }
             if cfg.apply_options {
                 perf::apply_options_txt(&instance_dir, &cfg)?;
+                if let Err(e) = crate::instances::publish_options(&paths, &instance_dir) {
+                    rep.log(format!("[instances] publish options failed: {e}"));
+                }
+            } else if let Err(e) = crate::instances::sync_java_state(&paths) {
+                rep.log(format!("[instances] sync failed: {e}"));
             }
             rep.status("Preparing game files...");
             let (child, name) = mc::launch_java(
@@ -1559,13 +1707,19 @@ impl PyreApp {
     }
 
     /// Instance folder used for Java content and launches: the active modpack's
-    /// own instance when it still exists, else the default `java` instance.
+    /// own instance when it still exists, else the selected Minecraft version's
+    /// own instance (`instances/versions/<version>/`).
     pub fn java_instance(&self) -> String {
         let id = self.cfg.active_modpack.trim();
         if modpacks::valid_pack_id(id) && modpacks::load_pack(&self.paths, id).is_some() {
             format!("packs/{id}")
         } else {
-            "java".to_string()
+            let version = self.cfg.selected_version.trim();
+            if version.is_empty() {
+                "java".to_string()
+            } else {
+                crate::instances::version_instance_name(version)
+            }
         }
     }
 
@@ -1622,6 +1776,22 @@ impl PyreApp {
                         "Removed {} from Horizon {}",
                         name,
                         home.join(horizon_store::folder_for_kind(kind)).display()
+                    ));
+                }
+                Err(e) => self.error = Some(format!("Could not remove {file}: {e}")),
+            }
+            return;
+        }
+        if !self.horizon_view() && kind == "resourcepack" {
+            match crate::instances::remove_resourcepack(&self.paths, file) {
+                Ok(n) => {
+                    self.status = if n > 0 {
+                        format!("Removed {file}")
+                    } else {
+                        format!("{file} was already gone")
+                    };
+                    self.logs.push(format!(
+                        "Removed resource pack {file} from shared library and {n} instance copy/copies."
                     ));
                 }
                 Err(e) => self.error = Some(format!("Could not remove {file}: {e}")),
@@ -1695,8 +1865,17 @@ impl PyreApp {
     pub fn activate_pack(&mut self, id: &str) {
         if self.cfg.active_modpack.trim() == id {
             self.cfg.active_modpack.clear();
-            self.status = "Modpack deactivated — Java launches use the default java instance.".into();
+            let version = self.cfg.selected_version.trim();
+            self.status = if version.is_empty() {
+                "Modpack deactivated — Java launches use the selected version's instance.".into()
+            } else {
+                format!(
+                    "Modpack deactivated — Java launches use Minecraft {version} instance {}.",
+                    crate::instances::version_instance_name(version)
+                )
+            };
             self.logs.push("Modpack deactivated.".into());
+            let _ = crate::instances::sync_java_state(&self.paths);
             return;
         }
         match modpacks::load_pack(&self.paths, id) {
@@ -1710,6 +1889,9 @@ impl PyreApp {
                     "Activated modpack {} as instance packs/{}.",
                     info.name, info.id
                 ));
+                if let Err(e) = crate::instances::sync_java_state(&self.paths) {
+                    self.logs.push(format!("[instances] sync failed: {e}"));
+                }
             }
             None => self.error = Some("That modpack is no longer installed.".into()),
         }

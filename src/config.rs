@@ -98,7 +98,8 @@ pub struct Config {
     pub horizon_version: String,
     /// Check GitHub releases for a newer Pyre on startup.
     pub auto_update_check: bool,
-    /// Installed modpack id used by Java launches; empty means the default `java` instance.
+    /// Installed modpack id used by Java launches; empty means the selected
+    /// Minecraft version's instance (`instances/versions/<version>/`).
     pub active_modpack: String,
     /// Show Pyre's activity in Discord Rich Presence (local Discord IPC).
     pub discord_rpc: bool,
@@ -169,9 +170,14 @@ pub struct Paths {
 
 impl Paths {
     pub fn new() -> Self {
-        let root = dirs::data_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("Pyre");
+        let root = std::env::var_os("PYRE_DATA_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                dirs::data_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join("Pyre")
+            });
         Self { root }
     }
 
@@ -195,6 +201,20 @@ impl Paths {
     }
     pub fn instance(&self, name: &str) -> PathBuf {
         self.instances().join(name)
+    }
+    /// Per-Minecraft-version Java instances (`instances/versions/<version>/`).
+    pub fn versions_root(&self) -> PathBuf {
+        self.instances().join("versions")
+    }
+    pub fn version_instance(&self, version: &str) -> PathBuf {
+        self.instance(&crate::instances::version_instance_name(version))
+    }
+    /// Shared Java settings and resource packs mirrored across all instances.
+    pub fn shared_root(&self) -> PathBuf {
+        self.root.join("shared")
+    }
+    pub fn shared_resourcepacks(&self) -> PathBuf {
+        self.shared_root().join("resourcepacks")
     }
     pub fn logs(&self) -> PathBuf {
         self.root.join("logs")
@@ -237,7 +257,9 @@ impl Paths {
             self.natives(),
             self.instances(),
             self.logs(),
-            self.instance("java"),
+            self.versions_root(),
+            self.shared_root(),
+            self.shared_resourcepacks(),
             self.packs_root(),
             self.bedrock_library(),
             self.updates_dir(),

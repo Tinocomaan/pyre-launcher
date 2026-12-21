@@ -133,24 +133,37 @@ impl PyreApp {
                                         } else {
                                             self.cfg.selected_version.clone()
                                         };
+                                        let mut picked_version: Option<String> = None;
                                         egui::ComboBox::from_id_salt("settings_version_combo")
                                             .selected_text(current)
                                             .width(180.0)
                                             .show_ui(ui, |ui| {
                                                 for id in &version_options {
-                                                    ui.selectable_value(
-                                                        &mut self.cfg.selected_version,
-                                                        id.clone(),
-                                                        id,
-                                                    );
+                                                    if ui
+                                                        .selectable_label(
+                                                            self.cfg.selected_version == *id,
+                                                            id,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        picked_version = Some(id.clone());
+                                                    }
                                                 }
                                             });
+                                        if let Some(v) = picked_version {
+                                            self.select_java_version(&v);
+                                        }
                                         ui.checkbox(&mut self.cfg.show_snapshots, "Show snapshots");
                                     } else {
                                         ui.spinner();
                                         ui.label(RichText::new("Loading versions...").size(12.5).color(dim));
                                     }
                                 });
+                                ui.label(
+                                    RichText::new("Each Minecraft version keeps its own instance under instances/versions/<version> (mods, saves, configs). Settings and resource packs stay synced across all Java instances.")
+                                        .size(11.5)
+                                        .color(faint),
+                                );
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new("Java Edition loader").size(13.0));
                                     for l in Loader::ALL {
@@ -294,8 +307,11 @@ impl PyreApp {
                                         if let Err(e) = perf::apply_options_txt(&d, &self.cfg) {
                                             self.error = Some(e);
                                         } else {
+                                            if let Err(e) = crate::instances::publish_options(&self.paths, &d) {
+                                                self.logs.push(format!("[instances] publish options failed: {e}"));
+                                            }
                                             self.status = format!(
-                                                "Performance options merged into instance {}.",
+                                                "Performance options merged into instance {} and synced to all instances.",
                                                 self.java_instance()
                                             );
                                         }
