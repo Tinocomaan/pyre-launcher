@@ -1,6 +1,6 @@
 # Pyre
 
-A Rust-native Minecraft launcher. Fast, ad-free by construction (no ad SDKs, no analytics, no sponsored placements), with every knob one Right Shift away — even while you're in-game.
+A Rust-native Minecraft launcher. Fast, ad-free by construction (no ad SDKs, no analytics, no sponsored placements), with every knob in one place.
 
 Four launch profiles in one binary: **Java Edition**, **Bedrock Edition**, **Rust Edition** ([Horizon](https://github.com/horizon-rust/horizon)) and **Rust Bedrock** ([Cinnabar](https://github.com/cinnabar-mc/cinnabar)).
 
@@ -44,7 +44,6 @@ macOS requirements:
 - Java 21 recommended for Java Edition — Pyre scans `JAVA_HOME`, `/Library/Java/JavaVirtualMachines`, `~/Library/Java/JavaVirtualMachines`, Homebrew `openjdk*` (`/opt/homebrew/opt`, `/usr/local/opt`), SDKMAN and `~/.jdks` and skips the `/usr/bin/java` stub
 - Java 25 (or none — Pyre downloads Mojang's macOS runtime, which unpacks to `jre.bundle/Contents/Home`) and Minecraft 26.3 files (or a Microsoft account that owns Java Edition) for Horizon
 - The Microsoft Store Bedrock profile is Windows-only; on macOS use Rust Bedrock (Cinnabar), which Pyre installs from the official DMG into `~/Applications/Cinnabar.app`
-- The Right Shift overlay reads global keys, so macOS asks for Accessibility permission (System Settings -> Privacy & Security -> Accessibility); Pyre prompts once and keeps running until it is granted
 - Locally built bundles are ad-hoc signed and open directly; if a downloaded copy carries a quarantine flag, clear it with `xattr -dr com.apple.quarantine /Applications/Pyre.app` or right-click -> Open
 
 ## The four launch profiles
@@ -78,13 +77,13 @@ Cinnabar is licensed under PolyForm Noncommercial 1.0.0; Pyre only downloads off
 
 ## Features
 
-- **In-game overlay (Right Shift)** — press Right Shift to toggle a separate frameless, transparent, always-on-top overlay window that floats above windowed or borderless Minecraft (like a client HUD panel). It has HUD tiles (heap, GC, render distance, FPS cap, mod count, clickable profile switcher), drag-to-move anywhere on its background, and live controls: RAM heap, GC preset, render/simulation distance, FPS cap, particles, graphics fast, entity shadows, VSync, AlwaysPreTouch, string dedup, dark theme, compact layout, custom resolution, UI scale, accent colors, and Install FPS Pack. Close with Right Shift, Esc, the Close button, or "Back to game". Exclusive fullscreen can't be covered by any normal window — use windowed or borderless mode. Settings save live and apply on the next launch.
-- **Discord Rich Presence (optional, off until an Application ID is set)** — Settings -> Discord Rich Presence toggles it and stores a Discord Application ID (or read `PYRE_DISCORD_CLIENT_ID` from the environment). Pyre connects only to Discord's local IPC socket (named pipe on Windows, Unix socket on macOS) and publishes the selected edition, current tab or launch job, active modpack and elapsed time. It reconnects automatically whenever Discord starts. Create any Discord application at https://discord.com/developers/applications, copy its numeric Application ID into Pyre (no bot or token needed).
-- **In-app updates (Windows + macOS)** Settings -> Launcher Updates (and the nav-bar **Update x.y.z** pill when a release is newer) checks GitHub Releases on startup, downloads `Pyre-<version>-windows-x64.exe` or `Pyre-<version>-macos-universal.zip`, verifies it against the release's `SHA256SUMS.txt`, then runs a detached helper that swaps `Pyre.exe` or `Pyre.app` in place after Pyre exits and relaunches it. No reinstall needed; turn startup checks off or trigger **Check now** / **Update & restart** manually in Settings.
+- **Discord Rich Presence** — enabled by default using Pyre's built-in Discord application (`476907979069849620`), so Discord shows **Pyre** as the activity with the selected edition, current tab or launch job, active modpack and elapsed time. Pyre connects only to Discord's local IPC socket (named pipe on Windows, Unix socket on macOS) and reconnects automatically whenever Discord starts. Settings -> Discord Rich Presence toggles it and accepts an optional numeric Discord Application ID override (also read from `PYRE_DISCORD_CLIENT_ID`); blank or non-numeric values fall back to the built-in app.
+- **Installed mod updates** — the installed list lives in a sidebar beside search results on the Mods tab, never above them. Pyre scans the active Java instance's `.jar` files at startup, after jobs and when the active instance changes, and shows available updates with per-mod **Update** and **Remove** controls plus **Update all**. Modrinth jars (including manually copied ones) are matched by SHA-512 via Modrinth's update endpoint; CurseForge jars installed by Pyre are checked through the CurseForge API when an API key is set. Updates download to a staging file, verify SHA-1 when provided, replace the old jar safely and refresh `<instance>/.pyre/installed.json`.
+- **One-click in-app updates (Windows + macOS)** — when a newer GitHub release exists, the Play tab shows an update banner with **Update to x.y.z & restart** and the nav-bar pill also starts the update directly. One click downloads `Pyre-<version>-windows-x64.exe` or `Pyre-<version>-macos-universal.zip` with live progress, verifies it against the release's `SHA256SUMS.txt`, stages a detached helper that swaps `Pyre.exe` or `Pyre.app` in place after Pyre exits and relaunches it, then shows **Restarting...**. If an attempt fails, Pyre keeps running on the current version and the button becomes **Retry** without re-checking. Startup checks can be turned off; Settings -> Launcher Updates still has **Check now** and manual update controls.
 - **Bedrock Store** — a dedicated tab backed by CurseForge's Minecraft Bedrock catalog (game id 78022) through the keyless public `api.curse.tools` mirror. Class selector: Add-ons, Texture Packs, Maps, Skins, Scripts. Packages (`.mcaddon`, `.mcpack`, `.mcworld`, ...) save into `<Pyre data>/bedrock/addons/`; press **Open** on a library file to hand it to Minecraft's own importer.
 - **Per-version Java instances** — every Minecraft version keeps its own folder under `instances/versions/<version>/` (mods, saves, configs, shaderpacks). Switching versions leaves the old version's files intact and creates/seeds the new version's instance. `options.txt`, `servers.dat` and `resourcepacks/` stay synced across all managed Java instances (version instances and modpack instances) through `shared/`, newest edit wins, and deleting a resource pack removes it everywhere. Existing `instances/java/` content is migrated automatically to the selected version's instance on first start.
 - **Modpacks (Fabric)** — dedicated **Packs** tab: search Modrinth `.mrpack` and CurseForge modpacks (both keyless), or import a local `.mrpack` / CurseForge pack `.zip` by path or drag-and-drop onto the window. Each pack installs into its own instance under `instances/packs/<id>/` with `pack.json`; pressing **Use this pack** makes Java launches and content installs use that pack's exact Minecraft version and Fabric loader. Forge, NeoForge and Quilt packs are rejected up front.
-- **Mods / Resource Packs / Shaders tabs** — search and one-click install into the active Java instance.
+- **Mods / Resource Packs / Shaders tabs** — search and one-click install into the active Java instance. Search and source controls stay pinned at the top; results scroll on the left while the installed-files sidebar sits on the right.
   - **Modrinth**: keyless, Fabric-filtered by your selected Minecraft version; required dependencies resolved automatically (depth <= 3).
   - **CurseForge**: needs a free API key from https://console.curseforge.com/ pasted into Settings -> Mod & Pack Sources. Class IDs: 6 mods, 12 resource packs, 6552 shaders; Fabric loader filter.
 - **FPS pack** (auto-install on first Fabric launch, or manual via "Install FPS Pack"): Sodium, Lithium, FerriteCore, ImmediatelyFast, EntityCulling, Krypton, Dynamic FPS, Fabric API.
@@ -100,8 +99,8 @@ Cinnabar is licensed under PolyForm Noncommercial 1.0.0; Pyre only downloads off
 `<Pyre data>` is `%APPDATA%\Pyre\` on Windows and `~/Library/Application Support/Pyre/` on macOS.
 
 - `config.json` — all settings (auto-saved; includes `auto_update_check` and `active_modpack`)
-- `instances/versions/<version>/` — per-Minecraft-version Java instances (mods, resourcepacks, shaderpacks, saves, options.txt, servers.dat); old `instances/java/` is migrated automatically
-- `instances/packs/<id>/` — each installed Fabric modpack instance (mods, resourcepacks, shaderpacks, saves, `pack.json` storing the pinned Minecraft version + Fabric loader)
+- `instances/versions/<version>/` — per-Minecraft-version Java instances (mods, resourcepacks, shaderpacks, saves, options.txt, servers.dat); old `instances/java/` is migrated automatically; `.pyre/installed.json` stores install metadata for update detection
+- `instances/packs/<id>/` — each installed Fabric modpack instance (mods, resourcepacks, shaderpacks, saves, `pack.json` storing the pinned Minecraft version + Fabric loader, `.pyre/installed.json` for launcher-installed mod metadata)
 - `shared/` — shared `options.txt`, `servers.dat` and `resourcepacks/` mirrored across every managed Java instance
 - `bedrock/addons/` — downloaded Bedrock Store packages (`.mcaddon`, `.mcpack`, `.mcworld`, ...)
 - `cache/updates/` — temporary launcher update downloads and swap helper scripts (cleaned up after relaunch)
@@ -124,23 +123,23 @@ Other locations:
 ## Project layout
 
 - `src/main.rs` — entry point, eframe window, app icon, window sizing
-- `src/app.rs` — app state, events, background jobs, Java launch pipeline, Horizon/Cinnabar launch orchestration (`launch_horizon`, `launch_cinnabar`, `monitor_horizon`), theming, macOS `open` for folders and the Accessibility-safe Right Shift monitor
+- `src/app.rs` — app state, events, background jobs, installed-mod update scanning/apply jobs, pending launcher-update retry state, Discord presence sync, Java launch pipeline, Horizon/Cinnabar launch orchestration (`launch_horizon`, `launch_cinnabar`, `monitor_horizon`), theming and macOS `open` for folders
 - `src/horizon.rs` — Horizon install/verify (Ed25519 + SHA-256), platform archives (Windows x64/arm64, macOS arm64/x64), unpack with executable bits, `research-lock.json` pins, Mojang 26.3/Java download with full asset/library/index completeness checks and automatic repair of partial copies (macOS `jre.bundle/Contents/Home`, symlinks, executable bits), `horizon-prepare` runner, Launch API + session stdin
 - `src/cinnabar.rs` — Cinnabar detection and install (Windows MSI, macOS DMG → `~/Applications/Cinnabar.app`), channel lookup, version query, launch
 - `src/rust_common.rs` — shared GitHub release model, SHA-256 sums, verified downloads, `Ctx` progress callbacks, quiet child processes
 - `src/theme.rs` — bundled fonts, textures, gradients, rounded image masking, painted pills/buttons
-- `src/ui.rs` — top nav (with update pill), status bar, Play tab (hero, edition cards, launch/account/tips), Mods/Packs/Shaders/Modpacks/Bedrock tabs, version picker
-- `src/ui_settings.rs` — Settings (including Cinnabar channel and Launcher Updates), Logs, in-game overlay viewport, auth modal, error toast
-- `src/config.rs` — config schema, GC/loader enums, paths (`versions_root`, `version_instance`, `shared_root`, `horizon_root`, `horizon_home`, `packs_root`, `bedrock_library`, `updates_dir`); `PYRE_DATA_DIR` overrides the data folder
+- `src/ui.rs` — top nav (with one-click update pill + progress), status bar, Play tab (update banner, hero, edition cards, launch/account/tips), Mods/Packs/Shaders/Bedrock tabs (two-column results + installed sidebar with mod update controls), Modpacks tab, version picker
+- `src/ui_settings.rs` — Settings (including Cinnabar channel and Launcher Updates), Logs, auth modal, error toast
+- `src/config.rs` — config schema, built-in Discord app ID fallback (`effective_discord_client_id`), GC/loader enums, paths (`versions_root`, `version_instance`, `shared_root`, `horizon_root`, `horizon_home`, `packs_root`, `bedrock_library`, `updates_dir`); `PYRE_DATA_DIR` overrides the data folder
 - `src/instances.rs` — per-version instance migration/creation, shared settings/resource-pack sync, resource-pack removal across instances
 - `src/updater.rs` — GitHub Releases update check, OS asset selection, SHA-256 verification, detached in-place swap helper (Windows exe + macOS `.app`)
 - `src/cf.rs`, `src/bedrock_store.rs` — keyless CurseForge mirror client and the Bedrock Store catalog/library
 - `src/modpacks.rs` — `.mrpack` / CurseForge modpack parsing, dependency downloads, atomic instance staging, local import, keyless CurseForge modpack search/versions
-- `src/discord_rpc.rs` — zero-dependency Discord IPC client (pipe/socket discovery, handshake, `SET_ACTIVITY` frames, reconnect loop) for Rich Presence
+- `src/discord_rpc.rs` — zero-dependency Discord IPC client (pipe/socket discovery, handshake, correctly framed `SET_ACTIVITY` payloads naming Pyre, close/error reply handling, reconnect loop) for Rich Presence
 - `src/net.rs` — HTTP agent, atomic downloads, parallel downloads
 - `src/perf.rs` — JVM argument builder, FPS pack list, options.txt merge
 - `src/auth.rs` — offline session, Microsoft device-code auth + refresh
-- `src/mods.rs` — Modrinth + CurseForge search/install, FPS pack
+- `src/mods.rs` — Modrinth + CurseForge search/install, FPS pack, per-instance install metadata (`.pyre/installed.json`), SHA-512 + CurseForge installed-mod update scanning and safe in-place updates
 - `src/porter.rs`, `src/horizon_store.rs` — Horizon registry store and Java-mod → Horizon content-mod porter
 - `src/mc.rs` — Mojang manifest, Fabric Meta install, Java detection (Windows and macOS), full Java launch pipeline, Bedrock launch (Windows only)
 - `build.rs` — embeds `assets/icon.ico` and version metadata into `Pyre.exe` (Windows targets only)

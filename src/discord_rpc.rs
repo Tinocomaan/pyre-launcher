@@ -69,12 +69,11 @@ fn next_nonce() -> String {
     )
 }
 
-/// One Discord IPC frame: length (LE u32), opcode (LE u32), payload bytes.
+/// One Discord IPC frame: opcode (LE u32), payload length (LE u32), payload bytes.
 fn encode_frame(op: u32, payload: &[u8]) -> Vec<u8> {
-    let len = 4 + payload.len();
-    let mut out = Vec::with_capacity(4 + len);
-    out.extend_from_slice(&(len as u32).to_le_bytes());
+    let mut out = Vec::with_capacity(8 + payload.len());
     out.extend_from_slice(&op.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     out.extend_from_slice(payload);
     out
 }
@@ -89,33 +88,51 @@ fn write_frame(conn: &mut dyn ReadWrite, op: u32, value: &serde_json::Value) -> 
 }
 
 fn read_frame(conn: &mut dyn ReadWrite) -> std::io::Result<(u32, Vec<u8>)> {
-    let mut head = [0u8; 4];
+    let mut head = [0u8; 8];
     conn.read_exact(&mut head)?;
-    let len = u32::from_le_bytes(head) as usize;
-    if len < 4 || len > 8 * 1024 * 1024 {
+    let op = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+    let len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+    if len > 8 * 1024 * 1024 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "bad Discord IPC frame length",
         ));
     }
-    let mut buf = vec![0u8; len];
-    conn.read_exact(&mut buf)?;
-    let op = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    Ok((op, buf[4..].to_vec()))
+    let mut payload = vec![0u8; len];
+    conn.read_exact(&mut payload)?;
+    Ok((op, payload))
 }
 
 /// Reads the reply to a command, answering any PING frames Discord sends first.
+/// A CLOSE frame or an ERROR dispatch becomes an error so the worker reconnects.
 fn read_reply(conn: &mut dyn ReadWrite) -> std::io::Result<()> {
     for _ in 0..8 {
         let (op, payload) = read_frame(conn)?;
         match op {
             3 => write_raw_frame(conn, 4, &payload)?,
-            1 => return Ok(()),
+            1 => {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                    if v["evt"].as_str() == Some("ERROR") {
+                        let msg = v["data"]["message"]
+                            .as_str()
+                            .unwrap_or("Discord rejected the IPC command");
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            msg.to_string(),
+                        ));
+                    }
+                }
+                return Ok(());
+            }
             2 => {
+                let detail = serde_json::from_slice::<serde_json::Value>(&payload)
+                    .ok()
+                    .and_then(|v| v["message"].as_str().map(str::to_string))
+                    .unwrap_or_else(|| "Discord closed the IPC connection".to_string());
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::ConnectionAborted,
-                    "Discord closed the IPC connection",
-                ))
+                    detail,
+                ));
             }
             _ => {}
         }
@@ -140,6 +157,9 @@ fn activity_payload(presence: Option<&Presence>, started: u64) -> serde_json::Va
             "args": {
                 "pid": std::process::id(),
                 "activity": {
+                    "name": "Pyre",
+                    "type": 0,
+                    "status_display_type": 0,
                     "details": clip(&p.details, 128),
                     "state": clip(&p.state, 128),
                     "timestamps": { "start": started },
@@ -304,21 +324,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frames_have_little_endian_length_and_opcode() {
+    fn frames_have_little_endian_opcode_then_length() {
         let frame = encode_frame(1, br#"{"v":1}"#);
-        assert_eq!(&frame[..4], &[11, 0, 0, 0]);
-        assert_eq!(&frame[4..8], &[1, 0, 0, 0]);
+        assert_eq!(&frame[..4], &[1, 0, 0, 0]);
+        assert_eq!(&frame[4..8], &[7, 0, 0, 0]);
         assert_eq!(&frame[8..], br#"{"v":1}"#);
     }
 
     #[test]
-    fn activity_payload_carries_details_and_timestamp() {
+    fn reads_frames_written_with_leading_opcode() {
+        let bytes = encode_frame(1, br#"{"cmd":"SET_ACTIVITY"}"#);
+        let mut cursor = std::io::Cursor::new(bytes);
+        let (op, payload) = read_frame(&mut cursor).unwrap();
+        assert_eq!(op, 1);
+        assert_eq!(payload, br#"{"cmd":"SET_ACTIVITY"}"#);
+    }
+
+    #[test]
+    fn close_frame_with_invalid_client_id_is_an_error() {
+        let bytes = encode_frame(2, br#"{"code":4000,"message":"Invalid Client ID"}"#);
+        let mut cursor = std::io::Cursor::new(bytes);
+        let err = read_reply(&mut cursor).unwrap_err();
+        assert!(err.to_string().contains("Invalid Client ID"));
+    }
+
+    #[test]
+    fn activity_payload_carries_pyre_name_details_and_timestamp() {
         let p = Presence {
             details: "Minecraft Java Edition".into(),
             state: "Ready to launch".into(),
         };
         let v = activity_payload(Some(&p), 1_700_000_000);
         assert_eq!(v["cmd"], "SET_ACTIVITY");
+        assert_eq!(v["args"]["activity"]["name"], "Pyre");
+        assert_eq!(v["args"]["activity"]["type"], 0);
+        assert_eq!(v["args"]["activity"]["status_display_type"], 0);
         assert_eq!(v["args"]["activity"]["details"], "Minecraft Java Edition");
         assert_eq!(v["args"]["activity"]["state"], "Ready to launch");
         assert_eq!(v["args"]["activity"]["timestamps"]["start"], 1_700_000_000u64);

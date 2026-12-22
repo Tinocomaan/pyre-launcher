@@ -2,6 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+/// Public Discord application id registered as "Pyre"; used for Rich Presence
+/// when the user has not configured their own application id.
+pub const DEFAULT_DISCORD_CLIENT_ID: &str = "476907979069849620";
+
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GcPreset {
     Aikar,
@@ -90,7 +94,6 @@ pub struct Config {
     pub refresh_token: String,
     pub last_profile: String,
     pub search_source: String,
-    pub open_overlay_on_start: bool,
     /// Cinnabar release track for "Rust Bedrock": "beta" (latest tagged release) or "nightly".
     pub cinnabar_channel: String,
     /// Horizon build for "Rust Edition": empty means the latest nightly; otherwise a pinned
@@ -103,8 +106,21 @@ pub struct Config {
     pub active_modpack: String,
     /// Show Pyre's activity in Discord Rich Presence (local Discord IPC).
     pub discord_rpc: bool,
-    /// Discord application id used for Rich Presence. Empty disables the IPC handshake.
+    /// Optional Discord application id override. Empty uses [`DEFAULT_DISCORD_CLIENT_ID`].
     pub discord_client_id: String,
+}
+
+impl Config {
+    /// Discord application id actually used for Rich Presence: the user's
+    /// override when it is a numeric snowflake, otherwise the built-in Pyre id.
+    pub fn effective_discord_client_id(&self) -> String {
+        let id = self.discord_client_id.trim();
+        if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) {
+            id.to_string()
+        } else {
+            DEFAULT_DISCORD_CLIENT_ID.to_string()
+        }
+    }
 }
 
 impl Default for Config {
@@ -141,7 +157,6 @@ impl Default for Config {
             refresh_token: String::new(),
             last_profile: "rust".to_string(),
             search_source: "modrinth".to_string(),
-            open_overlay_on_start: false,
             cinnabar_channel: "beta".to_string(),
             horizon_version: String::new(),
             auto_update_check: true,
@@ -274,5 +289,20 @@ impl Paths {
             .and_then(|s| serde_json::from_str::<Config>(&s).ok())
             .unwrap_or_default()
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discord_id_falls_back_to_builtin_when_blank_or_invalid() {
+        let mut cfg = Config::default();
+        cfg.discord_client_id = String::new();
+        assert_eq!(cfg.effective_discord_client_id(), DEFAULT_DISCORD_CLIENT_ID);
+        cfg.discord_client_id = "  not-a-number  ".into();
+        assert_eq!(cfg.effective_discord_client_id(), DEFAULT_DISCORD_CLIENT_ID);
+        cfg.discord_client_id = " 123456789012345678 ".into();
+        assert_eq!(cfg.effective_discord_client_id(), "123456789012345678");
+    }
 }

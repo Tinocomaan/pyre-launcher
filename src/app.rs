@@ -14,14 +14,11 @@ use crate::rust_common::{self, Ctx};
 use crate::theme;
 use crate::updater;
 
-use device_query::{DeviceQuery, DeviceState, Keycode};
 use eframe::egui::{self, Color32, Rounding, Stroke, Vec2};
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -248,6 +245,11 @@ pub enum Ev {
     Relaunch,
     /// A modpack was installed into its own instance.
     PackInstalled(Box<modpacks::PackInfo>),
+    /// Installed mod update scan finished for a Java instance.
+    ModUpdatesChecked {
+        instance: String,
+        result: Result<Vec<mods::ModUpdate>, String>,
+    },
 }
 
 #[derive(Clone)]
@@ -286,8 +288,6 @@ pub struct PyreApp {
     pub progress: Option<f32>,
     pub busy: Option<String>,
     pub error: Option<String>,
-    pub overlay_open: bool,
-    pub toggles: Arc<AtomicU32>,
     pub versions: Vec<(String, String)>,
     pub versions_loaded: bool,
     pub search_query: String,
@@ -318,39 +318,19 @@ pub struct PyreApp {
     /// Pack id armed for deletion (second click confirms).
     pub confirm_delete_pack: Option<String>,
     pub update_state: UpdateState,
+    /// Latest update info found by GitHub check; kept across a failed download so
+    /// the user can retry without re-checking.
+    pub pending_update: Option<updater::UpdateInfo>,
     pub relaunching: bool,
+    /// Newer compatible builds for the active Java instance's mods.
+    pub mod_updates: Vec<mods::ModUpdate>,
+    /// Java instance id the current `mod_updates` list belongs to.
+    pub mod_updates_instance: String,
+    pub mod_checking: bool,
+    pub mod_check_error: Option<String>,
     pub discord: crate::discord_rpc::DiscordRpc,
     pub discord_last_config: (bool, String),
     pub discord_last_presence: Option<crate::discord_rpc::Presence>,
-}
-
-fn spawn_rshift_monitor(toggles: Arc<AtomicU32>) {
-    std::thread::spawn(move || {
-        // macOS gates global key reads behind Accessibility permission. `checked_new`
-        // asks the system once and returns `None` until it is granted, so Pyre keeps
-        // running and polls instead of aborting before the player can allow it.
-        #[cfg(target_os = "macos")]
-        let mut device: Option<DeviceState> = None;
-        #[cfg(not(target_os = "macos"))]
-        let device = Some(DeviceState::new());
-        let mut prev = false;
-        loop {
-            #[cfg(target_os = "macos")]
-            if device.is_none() {
-                device = DeviceState::checked_new();
-            }
-            let Some(dev) = device.as_ref() else {
-                std::thread::sleep(Duration::from_millis(1000));
-                continue;
-            };
-            let down = dev.get_keys().contains(&Keycode::RShift);
-            if down && !prev {
-                toggles.fetch_add(1, Ordering::Relaxed);
-            }
-            prev = down;
-            std::thread::sleep(Duration::from_millis(35));
-        }
-    });
 }
 
 fn append_log_file(paths: &Paths, line: &str) {
@@ -375,13 +355,10 @@ impl PyreApp {
         let profile = Profile::from_key(&cfg.last_profile);
         let session = auth::offline_session(&cfg.player_name);
         let (tx, rx) = channel();
-        let toggles = Arc::new(AtomicU32::new(0));
-        spawn_rshift_monitor(toggles.clone());
         let last_cfg_json = serde_json::to_string_pretty(&cfg).unwrap_or_default();
-        let overlay_open = cfg.open_overlay_on_start;
         let packs = modpacks::list_packs(&paths);
         let auto_update = cfg.auto_update_check;
-        let discord_cfg = (cfg.discord_rpc, cfg.discord_client_id.trim().to_string());
+        let discord_cfg = (cfg.discord_rpc, cfg.effective_discord_client_id());
         let discord = crate::discord_rpc::DiscordRpc::spawn();
         discord.configure(discord_cfg.0, &discord_cfg.1);
         let mut app = Self {
@@ -398,8 +375,6 @@ impl PyreApp {
             progress: None,
             busy: None,
             error: None,
-            overlay_open,
-            toggles,
             versions: Vec::new(),
             versions_loaded: false,
             search_query: String::new(),
@@ -426,7 +401,12 @@ impl PyreApp {
             pack_path_input: String::new(),
             confirm_delete_pack: None,
             update_state: UpdateState::Idle,
+            pending_update: None,
             relaunching: false,
+            mod_updates: Vec::new(),
+            mod_updates_instance: String::new(),
+            mod_checking: false,
+            mod_check_error: None,
             discord,
             discord_last_config: discord_cfg,
             discord_last_presence: None,
@@ -434,6 +414,7 @@ impl PyreApp {
         app.init_java_instances();
         app.sync_discord_presence();
         app.startup_tasks(&ctx);
+        app.spawn_mod_update_check(&ctx);
         if auto_update {
             app.spawn_update_check(&ctx);
         }
@@ -560,6 +541,7 @@ impl PyreApp {
                     self.logs.push(format!("[instances] sync failed: {e}"));
                 }
                 self.refresh_packs();
+                self.spawn_mod_update_check(ctx);
             }
             Ev::Versions(list) => {
                 self.versions = list;
@@ -699,6 +681,7 @@ impl PyreApp {
                     );
                     self.logs.push(line.clone());
                     self.status = line;
+                    self.pending_update = Some(info.clone());
                     self.update_state = UpdateState::Available(info);
                 }
                 Ok(None) => {
@@ -706,12 +689,17 @@ impl PyreApp {
                         "Pyre {} is up to date.",
                         updater::current_version()
                     );
+                    self.pending_update = None;
                     self.update_state =
                         UpdateState::UpToDate(updater::current_version().to_string());
                 }
                 Err(e) => {
                     self.logs.push(format!("[update] {e}"));
-                    self.update_state = UpdateState::Error(e);
+                    if let Some(info) = self.pending_update.clone() {
+                        self.update_state = UpdateState::Available(info);
+                    } else {
+                        self.update_state = UpdateState::Error(e);
+                    }
                 }
             },
             Ev::UpdateProgress {
@@ -730,6 +718,38 @@ impl PyreApp {
                 self.status = format!("Update failed: {e}");
                 self.update_state = UpdateState::Error(e);
             }
+            Ev::ModUpdatesChecked { instance, result } => {
+                self.mod_checking = false;
+                if instance != self.java_instance() {
+                    return;
+                }
+                let had = if self.mod_updates_instance == instance {
+                    self.mod_updates.len()
+                } else {
+                    0
+                };
+                self.mod_updates_instance = instance;
+                match result {
+                    Ok(list) => {
+                        let count = list.len();
+                        self.mod_check_error = None;
+                        if count > 0 && count != had {
+                            self.logs.push(format!(
+                                "{count} mod update{} available.",
+                                if count == 1 { "" } else { "s" }
+                            ));
+                        }
+                        self.mod_updates = list;
+                    }
+                    Err(e) => {
+                        self.logs.push(format!("[mods] update check failed: {e}"));
+                        self.mod_check_error = Some(e);
+                        if had == 0 {
+                            self.mod_updates.clear();
+                        }
+                    }
+                }
+            }
             Ev::Relaunch => {
                 self.relaunching = true;
                 self.status = "Restarting Pyre into the new version...".into();
@@ -746,6 +766,7 @@ impl PyreApp {
                     "Modpack {} {} is ready as instance packs/{}.",
                     info.name, info.version, info.id
                 ));
+                self.spawn_mod_update_check(ctx);
             }
         }
     }
@@ -777,10 +798,7 @@ impl PyreApp {
 
     /// Pushes the current profile + activity to Discord Rich Presence when it changes.
     pub fn sync_discord_presence(&mut self) {
-        let cfg_now = (
-            self.cfg.discord_rpc,
-            self.cfg.discord_client_id.trim().to_string(),
-        );
+        let cfg_now = (self.cfg.discord_rpc, self.cfg.effective_discord_client_id());
         if cfg_now != self.discord_last_config {
             self.discord.configure(cfg_now.0, &cfg_now.1);
             self.discord_last_config = cfg_now;
@@ -852,10 +870,14 @@ impl PyreApp {
     /// Downloads the pending update, verifies its SHA-256 and starts the
     /// detached swap helper. `Ev::Relaunch` closes the window when it is ready.
     pub fn begin_update(&mut self, ctx: &egui::Context) {
-        let Some(info) = self.update_state.available().cloned() else {
+        let Some(info) = self
+            .pending_update
+            .clone()
+            .or_else(|| self.update_state.available().cloned())
+        else {
             return;
         };
-        if matches!(self.update_state, UpdateState::Downloading { .. }) {
+        if matches!(self.update_state, UpdateState::Downloading { .. }) || self.relaunching {
             return;
         }
         let rep = self.reporter(ctx);
@@ -884,6 +906,149 @@ impl PyreApp {
             match updater::download_and_apply(&agent, &paths, &info, &on_bytes, &log) {
                 Ok(()) => rep.send(Ev::Relaunch),
                 Err(e) => rep.send(Ev::UpdateFailed(e)),
+            }
+        });
+    }
+
+    /// Minecraft version used by the active Java launch (modpack's pinned
+    /// version when one is active, otherwise the selected version).
+    pub fn java_mc_version(&self) -> String {
+        let id = self.cfg.active_modpack.trim();
+        if modpacks::valid_pack_id(id) {
+            if let Some(pack) = modpacks::load_pack(&self.paths, id) {
+                if !pack.mc_version.is_empty() {
+                    return pack.mc_version;
+                }
+            }
+        }
+        self.cfg.selected_version.clone()
+    }
+
+    /// Scans the active Java instance's mods for newer compatible builds.
+    pub fn spawn_mod_update_check(&mut self, ctx: &egui::Context) {
+        if self.mod_checking || self.horizon_view() {
+            return;
+        }
+        let mc_version = self.java_mc_version();
+        if mc_version.trim().is_empty() {
+            return;
+        }
+        let instance = self.java_instance();
+        let instance_dir = self.paths.instance(&instance);
+        let loader = Some("fabric".to_string());
+        let cf_key = self.cfg.cf_api_key.clone();
+        self.mod_checking = true;
+        self.mod_check_error = None;
+        let rep = self.reporter(ctx);
+        std::thread::spawn(move || {
+            let agent = net::agent();
+            let log = |s: String| rep.log(s);
+            let result = mods::scan_mod_updates(
+                &agent,
+                &cf_key,
+                &instance_dir,
+                &mc_version,
+                loader.as_deref(),
+                &log,
+            );
+            rep.send(Ev::ModUpdatesChecked { instance, result });
+        });
+    }
+
+    /// Mod updates that belong to the currently active Java instance.
+    pub fn current_mod_updates(&self) -> &[mods::ModUpdate] {
+        if self.mod_updates_instance == self.java_instance() {
+            &self.mod_updates
+        } else {
+            &[]
+        }
+    }
+
+    pub fn mod_update_for(&self, file_name: &str) -> Option<&mods::ModUpdate> {
+        self.current_mod_updates()
+            .iter()
+            .find(|u| u.file_name == file_name)
+    }
+
+    /// Updates one installed mod file to the newer build found by the scan.
+    pub fn update_single_mod(&mut self, ctx: &egui::Context, file_name: &str) {
+        if self.busy.is_some() || self.horizon_view() {
+            return;
+        }
+        let Some(upd) = self.mod_update_for(file_name).cloned() else {
+            return;
+        };
+        let instance_dir = self.paths.instance(&self.java_instance());
+        self.mod_updates.retain(|u| u.file_name != file_name);
+        let title = upd.title.clone();
+        let label = format!("Updating {title}");
+        self.status = if upd.current_version.trim().is_empty() {
+            format!("Updating {title} to {}...", upd.latest_version_name)
+        } else {
+            format!(
+                "Updating {title} {} -> {}...",
+                upd.current_version, upd.latest_version_name
+            )
+        };
+        self.spawn_job(ctx, &label, move |rep| {
+            let agent = net::agent();
+            let log = |s: String| rep.log(s);
+            mods::apply_mod_update(&agent, &instance_dir, &upd, &log)
+        });
+    }
+
+    /// Updates every mod in the active Java instance that has a newer build.
+    pub fn update_all_mods(&mut self, ctx: &egui::Context) {
+        if self.busy.is_some() || self.horizon_view() {
+            return;
+        }
+        let updates = self.current_mod_updates().to_vec();
+        if updates.is_empty() {
+            return;
+        }
+        let instance_dir = self.paths.instance(&self.java_instance());
+        self.mod_updates.clear();
+        let total = updates.len();
+        let label = format!(
+            "Updating {total} mod{}",
+            if total == 1 { "" } else { "s" }
+        );
+        self.status = format!("Updating {total} mods...");
+        self.spawn_job(ctx, &label, move |rep| {
+            let agent = net::agent();
+            let log = |s: String| rep.log(s);
+            let mut ok = 0usize;
+            let mut failures: Vec<String> = Vec::new();
+            for (i, upd) in updates.iter().enumerate() {
+                rep.status(format!(
+                    "Updating {} ({} of {total})...",
+                    upd.title,
+                    i + 1
+                ));
+                match mods::apply_mod_update(&agent, &instance_dir, upd, &log) {
+                    Ok(msg) => {
+                        ok += 1;
+                        rep.log(msg);
+                    }
+                    Err(e) => {
+                        rep.log(format!("[mods] {}", e));
+                        failures.push(e);
+                    }
+                }
+                rep.progress((i + 1) as f32 / total as f32);
+            }
+            if ok == 0 {
+                Err(failures
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| "No mods could be updated.".into()))
+            } else if failures.is_empty() {
+                Ok(format!("Updated {ok} mod{}.", if ok == 1 { "" } else { "s" }))
+            } else {
+                Ok(format!(
+                    "Updated {ok} of {total} mods; {} failed (see Logs).",
+                    failures.len()
+                ))
             }
         });
     }
@@ -1785,6 +1950,11 @@ impl PyreApp {
         if !self.horizon_view() && kind == "resourcepack" {
             match crate::instances::remove_resourcepack(&self.paths, file) {
                 Ok(n) => {
+                    let current = self.paths.instance(&self.java_instance());
+                    let _ = mods::forget_installed(&current, kind, file);
+                    for dir in crate::instances::managed_instance_dirs(&self.paths) {
+                        let _ = mods::forget_installed(&dir, kind, file);
+                    }
                     self.status = if n > 0 {
                         format!("Removed {file}")
                     } else {
@@ -1798,9 +1968,18 @@ impl PyreApp {
             }
             return;
         }
+        let instance_dir = self.paths.instance(&self.java_instance());
         let path = self.content_dir(kind).join(file);
         match std::fs::remove_file(&path) {
             Ok(()) => {
+                if let Err(e) = mods::forget_installed(&instance_dir, kind, file) {
+                    self.logs.push(format!(
+                        "[mods] metadata cleanup failed for {file}: {e}"
+                    ));
+                }
+                if kind == "mod" {
+                    self.mod_updates.retain(|u| u.file_name != file);
+                }
                 self.status = format!("Removed {file}");
                 self.logs.push(format!("Removed {}", path.display()));
             }
@@ -2340,6 +2519,16 @@ impl eframe::App for PyreApp {
         while let Ok(ev) = self.rx.try_recv() {
             self.handle_event(ev, ctx);
         }
+        // Version switches, modpack activations and deletion change the active
+        // Java instance; scan its mods as soon as the switch is visible.
+        let active_instance = self.java_instance();
+        if !self.horizon_view()
+            && self.mod_updates_instance != active_instance
+            && !self.mod_checking
+            && !self.java_mc_version().trim().is_empty()
+        {
+            self.spawn_mod_update_check(ctx);
+        }
         // Dropping a .mrpack or CurseForge pack zip on the window imports it.
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -2364,17 +2553,10 @@ impl eframe::App for PyreApp {
                 self.session = fresh;
             }
         }
-        let presses = self.toggles.swap(0, Ordering::Relaxed);
-        if presses % 2 == 1 {
-            self.overlay_open = !self.overlay_open;
-        }
         self.apply_theme(ctx);
         self.ui_top(ctx);
         self.ui_status_bar(ctx);
         self.ui_center(ctx);
-        if self.overlay_open {
-            self.show_overlay(ctx);
-        }
         if self.version_picker.is_some() {
             self.ui_version_picker(ctx);
         }

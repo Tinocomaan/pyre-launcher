@@ -1,8 +1,8 @@
 use crate::net::{describe_err, download_to};
 use eframe::egui;
-use serde::Deserialize;
-use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,113 @@ pub const CF_API: &str = "https://api.curseforge.com/v1";
 const ICON_LIMIT: u64 = 4 * 1024 * 1024;
 /// Icons are scaled down to this many pixels on the long edge.
 const ICON_MAX_DIM: u32 = 128;
+/// Modrinth hash lookups are batched and bounded so one check never floods the API.
+const MAX_UPDATE_HASHES_PER_REQUEST: usize = 60;
+const MAX_UPDATE_BATCHES: usize = 4;
+const MAX_CF_UPDATE_PROJECTS: usize = 40;
+
+/// Persisted install metadata for one file, stored in `<instance>/.pyre/installed.json`.
+/// Lets Pyre recognize manually copied Modrinth jars by SHA-512 and know the
+/// source project/version of launcher-installed files.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledFile {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub version_id: String,
+    #[serde(default)]
+    pub version_name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub channel: String,
+    #[serde(default)]
+    pub sha512: String,
+}
+
+/// One installed mod file with a newer compatible build available.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModUpdate {
+    pub kind: String,
+    pub file_name: String,
+    pub title: String,
+    pub source: String,
+    pub project_id: String,
+    pub current_version: String,
+    pub latest_version_id: String,
+    pub latest_version_name: String,
+    pub latest_file_name: String,
+    pub latest_channel: String,
+    pub download_url: String,
+    pub sha1: Option<String>,
+}
+
+pub fn index_file(instance_dir: &Path) -> PathBuf {
+    instance_dir.join(".pyre").join("installed.json")
+}
+
+pub fn index_key(kind: &str, file_name: &str) -> String {
+    format!("{kind}:{file_name}")
+}
+
+pub fn load_index(instance_dir: &Path) -> BTreeMap<String, InstalledFile> {
+    fs::read_to_string(index_file(instance_dir))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_index(
+    instance_dir: &Path,
+    index: &BTreeMap<String, InstalledFile>,
+) -> Result<(), String> {
+    let path = index_file(instance_dir);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let text = serde_json::to_string_pretty(index).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+    fs::rename(&tmp, &path).map_err(|e| format!("replace {}: {e}", path.display()))
+}
+
+pub fn record_installed(instance_dir: &Path, entry: &InstalledFile) -> Result<(), String> {
+    let mut index = load_index(instance_dir);
+    index.insert(index_key(&entry.kind, &entry.file_name), entry.clone());
+    save_index(instance_dir, &index)
+}
+
+pub fn forget_installed(instance_dir: &Path, kind: &str, file_name: &str) -> Result<bool, String> {
+    let mut index = load_index(instance_dir);
+    if index.remove(&index_key(kind, file_name)).is_none() {
+        return Ok(false);
+    }
+    save_index(instance_dir, &index)?;
+    Ok(true)
+}
+
+pub fn sha512_file(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA512);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+    }
+    Some(hex::encode(ctx.finish().as_ref()))
+}
 
 #[derive(Clone, Debug)]
 pub struct CfFile {
@@ -26,6 +133,8 @@ pub struct CfFile {
     pub release_type: u32,
     pub file_date: String,
     pub downloads: u64,
+    /// SHA-1 reported by CurseForge, when present.
+    pub sha1: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -148,6 +257,8 @@ pub fn search_modrinth(
 struct MrVersion {
     #[serde(default)]
     id: String,
+    #[serde(default)]
+    project_id: String,
     #[serde(default)]
     name: String,
     #[serde(default)]
@@ -424,6 +535,34 @@ fn install_mr_version(
     let dest = dir.join(&file.filename);
     let sha = file.hashes.get("sha1").map(|s| s.as_str());
     download_to(ctx.agent, &file.url, &dest, sha, None)?;
+    let sha512 = file
+        .hashes
+        .get("sha512")
+        .cloned()
+        .filter(|s| !s.is_empty())
+        .or_else(|| sha512_file(&dest))
+        .unwrap_or_default();
+    let entry = InstalledFile {
+        kind: ctx.kind.to_string(),
+        file_name: file.filename.clone(),
+        source: "Modrinth".into(),
+        project_id: ver.project_id.clone(),
+        version_id: ver.id.clone(),
+        version_name: if !ver.version_number.is_empty() {
+            ver.version_number.clone()
+        } else {
+            ver.name.clone()
+        },
+        title: String::new(),
+        channel: match ver.version_type.as_str() {
+            "beta" | "alpha" => ver.version_type.clone(),
+            _ => "release".into(),
+        },
+        sha512,
+    };
+    if let Err(e) = record_installed(ctx.instance_dir, &entry) {
+        (ctx.log)(format!("[mods] metadata not saved for {}: {e}", file.filename));
+    }
     (ctx.log)(format!("Installed {} ({})", file.filename, ver.version_number));
     let mut count = 0;
     if ctx.kind == "mod" && depth < 3 {
@@ -555,6 +694,12 @@ fn parse_cf_file(f: &Value) -> CfFile {
         release_type: f["releaseType"].as_u64().unwrap_or(1) as u32,
         file_date: f["fileDate"].as_str().unwrap_or("").to_string(),
         downloads: f["downloadCount"].as_u64().unwrap_or(0),
+        sha1: f["hashes"].as_array().and_then(|arr| {
+            arr.iter()
+                .find(|h| h["algo"].as_u64() == Some(1))
+                .and_then(|h| h["value"].as_str())
+                .map(String::from)
+        }),
     }
 }
 
@@ -695,7 +840,30 @@ pub fn install_curseforge_file(
     let dir = ctx.instance_dir.join(content_folder(ctx.kind));
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let dest = dir.join(&file.file_name);
-    download_to(ctx.agent, &url, &dest, None, None)?;
+    download_to(ctx.agent, &url, &dest, file.sha1.as_deref(), None)?;
+    let entry = InstalledFile {
+        kind: ctx.kind.to_string(),
+        file_name: file.file_name.clone(),
+        source: "CurseForge".into(),
+        project_id: project_id.to_string(),
+        version_id: file.id.to_string(),
+        version_name: if !file.display_name.is_empty() {
+            file.display_name.clone()
+        } else {
+            file.file_name.clone()
+        },
+        title: String::new(),
+        channel: match file.release_type {
+            2 => "beta",
+            3 => "alpha",
+            _ => "release",
+        }
+        .to_string(),
+        sha512: sha512_file(&dest).unwrap_or_default(),
+    };
+    if let Err(e) = record_installed(ctx.instance_dir, &entry) {
+        (ctx.log)(format!("[mods] metadata not saved for {}: {e}", file.file_name));
+    }
     (ctx.log)(format!("Installed {}", file.file_name));
     Ok(file.file_name.clone())
 }
@@ -764,6 +932,373 @@ pub fn cf_file_url(f: &CfFile) -> Option<String> {
     ))
 }
 
+// ---------------------------------------------------------------------------
+// Installed mod update detection + in-place updates
+// ---------------------------------------------------------------------------
+
+fn modrinth_update_lookup(
+    agent: &ureq::Agent,
+    hashes: &[String],
+    mc_version: &str,
+    loader: Option<&str>,
+) -> Result<HashMap<String, MrVersion>, String> {
+    if hashes.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let loaders: Vec<&str> = loader.into_iter().collect();
+    let game_versions: Vec<&str> = if mc_version.is_empty() {
+        Vec::new()
+    } else {
+        vec![mc_version]
+    };
+    let body = json!({
+        "hashes": hashes,
+        "algorithm": "sha512",
+        "loaders": loaders,
+        "game_versions": game_versions,
+        "version_types": ["release", "beta", "alpha"],
+    });
+    let resp = agent
+        .post(&format!("{MODRINTH_API}/version_files/update"))
+        .set("Accept", "application/json")
+        .send_json(body)
+        .map_err(|e| format!("Modrinth update check failed: {}", describe_err(&e)))?;
+    resp.into_json::<HashMap<String, MrVersion>>()
+        .map_err(|e| format!("Modrinth sent an update reply Pyre could not read: {e}"))
+}
+
+fn mod_update_from_mr(
+    file_name: &str,
+    current_hash: &str,
+    entry: Option<&InstalledFile>,
+    latest: &MrVersion,
+) -> Option<ModUpdate> {
+    let is_current = latest.files.iter().any(|f| {
+        f.hashes
+            .get("sha512")
+            .map(|h| h.eq_ignore_ascii_case(current_hash))
+            .unwrap_or(false)
+    });
+    if is_current {
+        return None;
+    }
+    let file = latest.primary_file()?;
+    if !file.url.starts_with("https://") {
+        return None;
+    }
+    let title = entry
+        .map(|e| e.title.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| file_name.to_string());
+    let current_version = entry
+        .map(|e| {
+            if !e.version_name.is_empty() {
+                e.version_name.clone()
+            } else if !e.version_id.is_empty() {
+                e.version_id.clone()
+            } else {
+                String::new()
+            }
+        })
+        .unwrap_or_default();
+    let project_id = entry
+        .map(|e| e.project_id.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| latest.project_id.clone());
+    let latest_version_name = if !latest.version_number.is_empty() {
+        latest.version_number.clone()
+    } else if !latest.name.is_empty() {
+        latest.name.clone()
+    } else {
+        file.filename.clone()
+    };
+    Some(ModUpdate {
+        kind: "mod".into(),
+        file_name: file_name.to_string(),
+        title,
+        source: "Modrinth".into(),
+        project_id,
+        current_version,
+        latest_version_id: latest.id.clone(),
+        latest_version_name,
+        latest_file_name: file.filename.clone(),
+        latest_channel: match latest.version_type.as_str() {
+            "beta" | "alpha" => latest.version_type.clone(),
+            _ => "release".into(),
+        },
+        download_url: file.url.clone(),
+        sha1: file.hashes.get("sha1").cloned(),
+    })
+}
+
+fn cf_latest_compatible_file(
+    agent: &ureq::Agent,
+    api_key: &str,
+    project_id: &str,
+    mc_version: &str,
+    loader: Option<&str>,
+) -> Result<Option<CfFile>, String> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Ok(None);
+    }
+    let mut req = agent
+        .get(&format!("{CF_API}/mods/{project_id}/files"))
+        .set("x-api-key", key)
+        .set("Accept", "application/json")
+        .query("pageSize", "50");
+    if !mc_version.is_empty() {
+        req = req.query("gameVersion", mc_version);
+    }
+    if let Some(l) = loader {
+        let t = if l.eq_ignore_ascii_case("fabric") { "4" } else { "1" };
+        req = req.query("modLoaderType", t);
+    }
+    let resp = req.call().map_err(|e| match e {
+        ureq::Error::Status(403, _) => "CurseForge rejected the API key (403).".to_string(),
+        other => format!("CurseForge update check failed: {}", describe_err(&other)),
+    })?;
+    let v: Value = resp.into_json().map_err(|e| e.to_string())?;
+    let mut files = parse_cf_files(&v["data"]);
+    files.sort_by(|a, b| b.file_date.cmp(&a.file_date));
+    Ok(files
+        .into_iter()
+        .find(|f| cf_mod_version(f, mc_version, loader).compatible))
+}
+
+fn cf_update_from_file(
+    entry: &InstalledFile,
+    file: &CfFile,
+    file_name: &str,
+) -> Option<ModUpdate> {
+    if entry.version_id == file.id.to_string() {
+        return None;
+    }
+    let url = cf_file_url(file)?;
+    let title = if !entry.title.trim().is_empty() {
+        entry.title.clone()
+    } else if !file.display_name.is_empty() {
+        file.display_name.clone()
+    } else {
+        file_name.to_string()
+    };
+    let latest_version_name = if !file.display_name.is_empty() {
+        file.display_name.clone()
+    } else {
+        file.file_name.clone()
+    };
+    Some(ModUpdate {
+        kind: "mod".into(),
+        file_name: file_name.to_string(),
+        title,
+        source: "CurseForge".into(),
+        project_id: entry.project_id.clone(),
+        current_version: if !entry.version_name.is_empty() {
+            entry.version_name.clone()
+        } else {
+            entry.version_id.clone()
+        },
+        latest_version_id: file.id.to_string(),
+        latest_version_name,
+        latest_file_name: file.file_name.clone(),
+        latest_channel: match file.release_type {
+            2 => "beta",
+            3 => "alpha",
+            _ => "release",
+        }
+        .to_string(),
+        download_url: url,
+        sha1: file.sha1.clone(),
+    })
+}
+
+/// Checks installed mod jars in `instance_dir/mods` for newer compatible builds.
+/// Modrinth-known jars (launcher-installed or manually copied) are matched by
+/// SHA-512; CurseForge-installed jars use their stored project/file ids and the
+/// configured API key. Never writes files.
+pub fn scan_mod_updates(
+    agent: &ureq::Agent,
+    api_key: &str,
+    instance_dir: &Path,
+    mc_version: &str,
+    loader: Option<&str>,
+    log: &dyn Fn(String),
+) -> Result<Vec<ModUpdate>, String> {
+    let dir = instance_dir.join(content_folder("mod"));
+    let files = list_installed(&dir, &[".jar"]);
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let index = load_index(instance_dir);
+    let mut hashes: Vec<String> = Vec::new();
+    let mut hash_to_file: HashMap<String, String> = HashMap::new();
+    let mut cf_entries: Vec<(String, InstalledFile)> = Vec::new();
+
+    for file_name in &files {
+        let Some(hash) = sha512_file(&dir.join(file_name)) else {
+            continue;
+        };
+        let key = index_key("mod", file_name);
+        let entry = index.get(&key).filter(|e| {
+            e.sha512.is_empty() || e.sha512.eq_ignore_ascii_case(&hash)
+        });
+        let indexed_hash = entry.is_some();
+        if let Some(e) = entry {
+            if e.source == "CurseForge" && !e.project_id.is_empty() {
+                cf_entries.push((file_name.clone(), e.clone()));
+                continue;
+            }
+        }
+        // Modrinth entries and manual/legacy/changed jars are identified by hash.
+        if indexed_hash && entry.map(|e| e.source != "Modrinth").unwrap_or(false) {
+            continue;
+        }
+        if !hashes.iter().any(|h| h.eq_ignore_ascii_case(&hash)) {
+            hashes.push(hash.clone());
+        }
+        hash_to_file.insert(hash.to_ascii_lowercase(), file_name.clone());
+    }
+
+    let mut updates: Vec<ModUpdate> = Vec::new();
+    if !hashes.is_empty() {
+        let total = hashes.len();
+        for chunk in hashes
+            .chunks(MAX_UPDATE_HASHES_PER_REQUEST)
+            .take(MAX_UPDATE_BATCHES)
+        {
+            let latest_map = modrinth_update_lookup(agent, chunk, mc_version, loader)?;
+            let latest_by_hash: HashMap<String, &MrVersion> = latest_map
+                .iter()
+                .map(|(k, v)| (k.to_ascii_lowercase(), v))
+                .collect();
+            for hash in chunk {
+                let Some(latest) = latest_by_hash.get(&hash.to_ascii_lowercase()) else {
+                    continue;
+                };
+                let Some(file_name) = hash_to_file.get(&hash.to_ascii_lowercase()) else {
+                    continue;
+                };
+                let key = index_key("mod", file_name);
+                let entry = index
+                    .get(&key)
+                    .filter(|e| e.sha512.is_empty() || e.sha512.eq_ignore_ascii_case(hash));
+                if let Some(u) = mod_update_from_mr(file_name, hash, entry, latest) {
+                    if entry.map_or(true, |e| e.version_id != u.latest_version_id) {
+                        updates.push(u);
+                    }
+                }
+            }
+        }
+        if total > MAX_UPDATE_HASHES_PER_REQUEST * MAX_UPDATE_BATCHES {
+            log(format!(
+                "[mods] update check covered the first {} of {} mods.",
+                MAX_UPDATE_HASHES_PER_REQUEST * MAX_UPDATE_BATCHES,
+                total
+            ));
+        }
+    }
+
+    let key = api_key.trim();
+    if !cf_entries.is_empty() && !key.is_empty() {
+        for (file_name, entry) in cf_entries.into_iter().take(MAX_CF_UPDATE_PROJECTS) {
+            match cf_latest_compatible_file(agent, key, &entry.project_id, mc_version, loader) {
+                Ok(Some(file)) => {
+                    if let Some(u) = cf_update_from_file(&entry, &file, &file_name) {
+                        updates.push(u);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => log(format!(
+                    "[mods] CurseForge update check failed for {file_name}: {e}"
+                )),
+            }
+        }
+    }
+
+    updates.sort_by(|a, b| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()));
+    Ok(updates)
+}
+
+/// Downloads and installs the newer build described by `upd`, atomically replaces
+/// the old file (removing it when the file name changed) and refreshes the index.
+pub fn apply_mod_update(
+    agent: &ureq::Agent,
+    instance_dir: &Path,
+    upd: &ModUpdate,
+    log: &dyn Fn(String),
+) -> Result<String, String> {
+    let dir = instance_dir.join(content_folder(&upd.kind));
+    fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    let new_name = safe_jar_name(&upd.latest_file_name)?;
+    let stage = dir.join(format!(".pyre-update-{new_name}"));
+    if stage.exists() {
+        let _ = fs::remove_file(&stage);
+    }
+    if let Err(e) = download_to(agent, &upd.download_url, &stage, upd.sha1.as_deref(), None) {
+        let _ = fs::remove_file(&stage);
+        return Err(format!("Could not update {}: {e}", upd.file_name));
+    }
+    let dest = dir.join(&new_name);
+    let backup = dir.join(format!(".pyre-old-{new_name}"));
+    if backup.exists() {
+        let _ = fs::remove_file(&backup);
+    }
+    let had_dest = dest.is_file();
+    if had_dest {
+        if let Err(e) = fs::rename(&dest, &backup) {
+            let _ = fs::remove_file(&stage);
+            return Err(format!("Could not replace {}: {e}", dest.display()));
+        }
+    }
+    if let Err(e) = fs::rename(&stage, &dest) {
+        if had_dest {
+            let _ = fs::rename(&backup, &dest);
+        }
+        let _ = fs::remove_file(&stage);
+        return Err(format!("Could not install {}: {e}", dest.display()));
+    }
+    if had_dest {
+        let _ = fs::remove_file(&backup);
+    }
+    if new_name != upd.file_name {
+        let old = dir.join(&upd.file_name);
+        if old.is_file() {
+            if let Err(e) = fs::remove_file(&old) {
+                log(format!(
+                    "[mods] old file {} could not be removed: {e}",
+                    old.display()
+                ));
+            }
+        }
+    }
+    let entry = InstalledFile {
+        kind: upd.kind.clone(),
+        file_name: new_name.clone(),
+        source: upd.source.clone(),
+        project_id: upd.project_id.clone(),
+        version_id: upd.latest_version_id.clone(),
+        version_name: upd.latest_version_name.clone(),
+        title: if upd.title == upd.file_name {
+            String::new()
+        } else {
+            upd.title.clone()
+        },
+        channel: upd.latest_channel.clone(),
+        sha512: sha512_file(&dest).unwrap_or_default(),
+    };
+    let mut index = load_index(instance_dir);
+    index.remove(&index_key(&upd.kind, &upd.file_name));
+    index.insert(index_key(&upd.kind, &new_name), entry);
+    if let Err(e) = save_index(instance_dir, &index) {
+        log(format!("[mods] metadata not saved for {new_name}: {e}"));
+    }
+    Ok(format!(
+        "Updated {} to {} ({new_name})",
+        upd.title, upd.latest_version_name
+    ))
+}
+
 /// Downloads and decodes a project icon into RGBA. Oversized icons are scaled down
 /// so a grid of results stays light on texture memory.
 pub fn fetch_icon(agent: &ureq::Agent, url: &str) -> Result<egui::ColorImage, String> {
@@ -799,6 +1334,9 @@ pub fn list_installed(dir: &Path, exts: &[&str]) -> Vec<String> {
                 continue;
             }
             let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with(".pyre-") {
+                continue;
+            }
             let lower = name.to_lowercase();
             if exts.iter().any(|x| lower.ends_with(x)) {
                 out.push(name);
@@ -915,5 +1453,200 @@ mod tests {
             cf_file_url(f).unwrap(),
             "https://edge.forgecdn.net/files/5551/234/sodium-0.9.4.jar"
         );
+    }
+
+    #[test]
+    fn sha512_and_installed_index_round_trip() {
+        let dir = std::env::temp_dir().join(format!("pyre-mods-index-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("sample.jar");
+        fs::write(&jar, b"abc").unwrap();
+        assert_eq!(
+            sha512_file(&jar).unwrap(),
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        );
+        let entry = InstalledFile {
+            kind: "mod".into(),
+            file_name: "sample.jar".into(),
+            source: "Modrinth".into(),
+            project_id: "AANobbMI".into(),
+            version_id: "ver1".into(),
+            version_name: "1.0".into(),
+            title: "Sodium".into(),
+            channel: "release".into(),
+            sha512: sha512_file(&jar).unwrap(),
+        };
+        record_installed(&dir, &entry).unwrap();
+        let loaded = load_index(&dir);
+        assert_eq!(loaded.get("mod:sample.jar"), Some(&entry));
+        assert!(forget_installed(&dir, "mod", "sample.jar").unwrap());
+        assert!(load_index(&dir).is_empty());
+        assert!(!forget_installed(&dir, "mod", "sample.jar").unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn modrinth_update_detects_older_and_skips_current_hash() {
+        let latest: MrVersion = serde_json::from_str(
+            r#"{
+                "id": "new-ver",
+                "project_id": "AANobbMI",
+                "name": "Sodium 0.9.4",
+                "version_number": "0.9.4+mc26.4",
+                "version_type": "release",
+                "files": [
+                    {
+                        "url": "https://cdn.modrinth.com/new.jar",
+                        "filename": "sodium-0.9.4.jar",
+                        "primary": true,
+                        "hashes": {
+                            "sha1": "1111",
+                            "sha512": "newhash"
+                        }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let entry = InstalledFile {
+            kind: "mod".into(),
+            file_name: "sodium-0.9.3.jar".into(),
+            source: "Modrinth".into(),
+            project_id: "AANobbMI".into(),
+            version_id: "old-ver".into(),
+            version_name: "0.9.3+mc26.4".into(),
+            title: "Sodium".into(),
+            sha512: "oldhash".into(),
+            ..Default::default()
+        };
+        assert!(mod_update_from_mr("sodium-0.9.3.jar", "newhash", Some(&entry), &latest).is_none());
+        let upd = mod_update_from_mr("sodium-0.9.3.jar", "oldhash", Some(&entry), &latest).unwrap();
+        assert_eq!(upd.file_name, "sodium-0.9.3.jar");
+        assert_eq!(upd.title, "Sodium");
+        assert_eq!(upd.latest_version_id, "new-ver");
+        assert_eq!(upd.latest_file_name, "sodium-0.9.4.jar");
+        assert_eq!(upd.download_url, "https://cdn.modrinth.com/new.jar");
+        assert_eq!(upd.sha1.as_deref(), Some("1111"));
+        // A manually copied jar with no metadata still maps to a Modrinth update.
+        let manual = mod_update_from_mr("manual.jar", "manualhash", None, &latest).unwrap();
+        assert_eq!(manual.project_id, "AANobbMI");
+        assert_eq!(manual.title, "manual.jar");
+        assert!(manual.current_version.is_empty());
+        assert_eq!(manual.latest_version_name, "0.9.4+mc26.4");
+    }
+
+    #[test]
+    fn apply_update_replaces_old_jar_and_refreshes_index() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let payload = b"new-mod-jar-bytes".to_vec();
+        let expected_sha1 = {
+            let mut h = sha1::Sha1::new();
+            use sha1::Digest as _;
+            h.update(&payload);
+            hex::encode(h.finalize())
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = payload.clone();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    served.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&served);
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("pyre-mod-apply-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mods_dir = dir.join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(mods_dir.join("old.jar"), b"old-mod-jar-bytes").unwrap();
+        let old_entry = InstalledFile {
+            kind: "mod".into(),
+            file_name: "old.jar".into(),
+            source: "Modrinth".into(),
+            project_id: "AANobbMI".into(),
+            version_id: "old-ver".into(),
+            version_name: "0.9.3".into(),
+            title: "Sodium".into(),
+            channel: "release".into(),
+            sha512: sha512_file(&mods_dir.join("old.jar")).unwrap(),
+        };
+        record_installed(&dir, &old_entry).unwrap();
+        let upd = ModUpdate {
+            kind: "mod".into(),
+            file_name: "old.jar".into(),
+            title: "Sodium".into(),
+            source: "Modrinth".into(),
+            project_id: "AANobbMI".into(),
+            current_version: "0.9.3".into(),
+            latest_version_id: "new-ver".into(),
+            latest_version_name: "0.9.4".into(),
+            latest_file_name: "new.jar".into(),
+            latest_channel: "release".into(),
+            download_url: format!("http://{addr}/new.jar"),
+            sha1: Some(expected_sha1),
+        };
+        let agent = ureq::AgentBuilder::new().build();
+        let logs = std::cell::RefCell::new(Vec::new());
+        let log = |s: String| logs.borrow_mut().push(s);
+        let msg = apply_mod_update(&agent, &dir, &upd, &log).unwrap();
+        assert!(msg.contains("Sodium"));
+        assert!(!mods_dir.join("old.jar").exists());
+        assert_eq!(fs::read(mods_dir.join("new.jar")).unwrap(), payload);
+        let index = load_index(&dir);
+        assert!(!index.contains_key("mod:old.jar"));
+        let entry = index.get("mod:new.jar").unwrap();
+        assert_eq!(entry.version_id, "new-ver");
+        assert_eq!(entry.sha512, sha512_file(&mods_dir.join("new.jar")).unwrap());
+        assert_eq!(list_installed(&mods_dir, &[".jar"]), vec!["new.jar".to_string()]);
+        // A leftover temp file from an interrupted update is ignored.
+        fs::write(mods_dir.join(".pyre-update-stale.jar"), b"stale").unwrap();
+        assert_eq!(list_installed(&mods_dir, &[".jar"]), vec!["new.jar".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn curseforge_update_detects_newer_file() {
+        let file: CfFile = parse_cf_file(
+            &serde_json::from_str::<Value>(
+                r#"{
+                    "id": 6000001,
+                    "displayName": "Sodium 0.9.4",
+                    "fileName": "sodium-0.9.4.jar",
+                    "releaseType": 1,
+                    "fileDate": "2026-12-08T17:00:48Z",
+                    "downloadCount": 99,
+                    "gameVersions": ["26.4.1", "Fabric"],
+                    "hashes": [{"value": "abc123", "algo": 1}]
+                }"#,
+            )
+            .unwrap(),
+        );
+        let entry = InstalledFile {
+            kind: "mod".into(),
+            file_name: "sodium-0.9.3.jar".into(),
+            source: "CurseForge".into(),
+            project_id: "394".into(),
+            version_id: "6000000".into(),
+            version_name: "Sodium 0.9.3".into(),
+            title: "Sodium".into(),
+            ..Default::default()
+        };
+        assert!(cf_update_from_file(&entry, &file, "sodium-0.9.3.jar").is_some());
+        let same = InstalledFile {
+            version_id: "6000001".into(),
+            ..entry.clone()
+        };
+        assert!(cf_update_from_file(&same, &file, "sodium-0.9.3.jar").is_none());
+        assert_eq!(file.sha1.as_deref(), Some("abc123"));
     }
 }

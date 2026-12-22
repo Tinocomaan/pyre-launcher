@@ -1,11 +1,11 @@
-use crate::app::{Profile, PyreApp, Tab, UpdateState};
+use crate::app::{PyreApp, Tab, UpdateState};
 use crate::config::{Config, GcPreset, Loader};
 use crate::perf;
 use crate::theme;
 use crate::updater;
 use eframe::egui::{
-    self, Align, Align2, Color32, FontId, Frame, Layout, Margin, Pos2, Rect, RichText, Rounding,
-    ScrollArea, Sense, Stroke, Ui, Vec2,
+    self, Align, Align2, Color32, FontId, Frame, Layout, Margin, RichText, Rounding, ScrollArea,
+    Sense, Stroke, Ui, Vec2,
 };
 
 const ACCENT_PRESETS: [[u8; 3]; 8] = [
@@ -18,30 +18,6 @@ const ACCENT_PRESETS: [[u8; 3]; 8] = [
     [239, 68, 68],
     [20, 184, 166],
 ];
-
-// The overlay is always dark so it reads cleanly over any game.
-const OV_TEXT: Color32 = Color32::from_rgb(244, 241, 249);
-const OV_DIM: Color32 = Color32::from_rgb(176, 172, 194);
-const OV_FAINT: Color32 = Color32::from_rgb(124, 120, 144);
-
-fn ov_card() -> Color32 {
-    Color32::from_rgba_unmultiplied(255, 255, 255, 13)
-}
-fn ov_card2() -> Color32 {
-    Color32::from_rgba_unmultiplied(255, 255, 255, 24)
-}
-fn ov_stroke() -> Color32 {
-    Color32::from_rgba_unmultiplied(255, 255, 255, 26)
-}
-
-fn gc_short_ov(g: GcPreset) -> &'static str {
-    match g {
-        GcPreset::Aikar => "Aikar G1",
-        GcPreset::Zgc => "ZGC",
-        GcPreset::Tuned => "Tuned G1",
-        GcPreset::Off => "Default",
-    }
-}
 
 fn open_url(url: &str) {
     #[cfg(windows)]
@@ -354,10 +330,7 @@ impl PyreApp {
                                     ui.color_edit_button_srgb(&mut self.cfg.accent);
                                 });
                                 ui.add(egui::Slider::new(&mut self.cfg.font_scale, 0.8..=1.35).text("UI scale"));
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.checkbox(&mut self.cfg.compact, "Compact layout");
-                                    ui.checkbox(&mut self.cfg.open_overlay_on_start, "Open overlay on start");
-                                });
+                                ui.checkbox(&mut self.cfg.compact, "Compact layout");
                             });
 
                             // ---------------- Sources ----------------
@@ -441,7 +414,7 @@ impl PyreApp {
                                 ui.add_space(3.0);
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new("Checks GitHub Releases for this OS, downloads the release asset over HTTPS, verifies its SHA-256 against the release's SHA256SUMS.txt, then stages a helper that swaps the executable (Windows) or Pyre.app bundle (macOS) after Pyre exits and relaunches it.")
+                                        RichText::new("One click on Update downloads this OS's release asset over HTTPS, verifies its SHA-256 against the release's SHA256SUMS.txt, then stages a helper that swaps the executable (Windows) or Pyre.app bundle (macOS) after Pyre exits and relaunches it. If an attempt fails, Pyre keeps running and the button becomes Retry.")
                                             .size(11.5)
                                             .color(faint),
                                     )
@@ -514,7 +487,7 @@ impl PyreApp {
                                     }
                                 });
 
-                                if let Some(info) = state.available().cloned() {
+                                if let Some(info) = self.pending_update.clone() {
                                     ui.add_space(8.0);
                                     Frame::none()
                                         .fill(theme::with_alpha(acc, 22))
@@ -544,19 +517,27 @@ impl PyreApp {
                                                 );
                                             }
                                             ui.add_space(6.0);
+                                            let failed = matches!(state, UpdateState::Error(_));
                                             let st = theme::ButtonStyle {
                                                 top: self.accent_hi(),
                                                 bottom: acc,
                                                 text: theme::text_on(acc),
                                                 radius: 10.0,
                                                 height: 38.0,
-                                                width: 230.0,
-                                                glow: true,
+                                                width: 260.0,
+                                                glow: !failed,
+                                            };
+                                            let label = if failed {
+                                                format!("Retry update to {} & restart", info.version)
+                                            } else {
+                                                format!("Update to {} & restart", info.version)
                                             };
                                             if theme::gradient_button(
                                                 ui,
-                                                &format!("Update to {} & restart", info.version),
-                                                !busy_checking && self.busy.is_none(),
+                                                &label,
+                                                !busy_checking
+                                                    && self.busy.is_none()
+                                                    && !self.relaunching,
                                                 &st,
                                                 self.card_bg2(),
                                                 faint,
@@ -564,6 +545,19 @@ impl PyreApp {
                                             .clicked()
                                             {
                                                 self.begin_update(ctx);
+                                            }
+                                            if let UpdateState::Error(e) = &state {
+                                                ui.add_space(4.0);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "Last attempt failed: {e}. Pyre keeps running on v{cur} — press Retry."
+                                                        ))
+                                                        .size(11.5)
+                                                        .color(self.warn_col()),
+                                                    )
+                                                    .wrap(),
+                                                );
                                             }
                                         });
                                 }
@@ -588,21 +582,6 @@ impl PyreApp {
                                             .color(faint),
                                     );
                                 }
-                                if let UpdateState::Error(e) = &state {
-                                    if self.logs.iter().any(|l| l.contains("[update]")) {
-                                        ui.add_space(4.0);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(format!(
-                                                    "Last update attempt: {e}. Pyre keeps running on v{cur}."
-                                                ))
-                                                .size(11.5)
-                                                .color(faint),
-                                            )
-                                            .wrap(),
-                                        );
-                                    }
-                                }
                                 if self.relaunching {
                                     ui.add_space(6.0);
                                     ui.label(
@@ -621,10 +600,13 @@ impl PyreApp {
                                 );
                                 ui.add_space(4.0);
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new("Discord application id").size(13.0));
+                                    ui.label(
+                                        RichText::new("Discord application id (optional override)")
+                                            .size(13.0),
+                                    );
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.cfg.discord_client_id)
-                                            .hint_text("Paste your Discord Application ID")
+                                            .hint_text("Blank uses Pyre's built-in app ID")
                                             .desired_width(300.0)
                                             .margin(Margin::symmetric(10.0, 7.0)),
                                     );
@@ -638,11 +620,11 @@ impl PyreApp {
                                 let (line, col) = if !self.cfg.discord_rpc {
                                     ("Off — Pyre does not open Discord's local IPC socket.".to_string(), faint)
                                 } else if id.is_empty() {
-                                    ("Create a Discord application (any name, no bot needed), copy its Application ID here, and keep the Discord desktop app running. You can also set PYRE_DISCORD_CLIENT_ID in the environment.".to_string(), self.warn_col())
+                                    ("On — using Pyre's built-in Discord application, so Discord shows Pyre as the activity instead of game detection. Keep the Discord desktop app running; optionally paste your own numeric Application ID to override it, or set PYRE_DISCORD_CLIENT_ID.".to_string(), faint)
                                 } else if !valid_id {
-                                    ("That Application ID has non-digit characters — copy the numeric Application ID from General Information.".to_string(), self.warn_col())
+                                    ("That Application ID has non-digit characters — Pyre falls back to its built-in app until a numeric Application ID is entered.".to_string(), self.warn_col())
                                 } else {
-                                    ("On — talks only to Discord's local IPC socket (named pipe on Windows, Unix socket on macOS). Shows the selected edition, current tab/launch, active modpack and elapsed time; reconnects when Discord opens.".to_string(), faint)
+                                    ("On — using your custom Discord application ID. Talks only to Discord's local IPC socket (named pipe on Windows, Unix socket on macOS) and shows Pyre activity: selected edition, current tab/launch, active modpack and elapsed time; reconnects when Discord opens.".to_string(), faint)
                                 };
                                 ui.add(egui::Label::new(RichText::new(line).size(11.5).color(col)).wrap());
                             });
@@ -744,332 +726,6 @@ impl PyreApp {
                         }
                     });
             });
-    }
-
-    // ----- In-game overlay --------------------------------------------------
-
-    fn overlay_visuals(&self) -> egui::Visuals {
-        let acc = self.accent();
-        let mut v = egui::Visuals::dark();
-        v.dark_mode = true;
-        v.override_text_color = Some(OV_TEXT);
-        v.panel_fill = Color32::TRANSPARENT;
-        v.window_fill = Color32::from_rgb(16, 14, 22);
-        v.extreme_bg_color = Color32::from_rgba_unmultiplied(255, 255, 255, 18);
-        v.faint_bg_color = ov_card2();
-        v.selection.bg_fill = theme::with_alpha(acc, 80);
-        v.selection.stroke = Stroke::new(1.0_f32, acc);
-        v.hyperlink_color = acc;
-        v.widgets.inactive.bg_fill = ov_card2();
-        v.widgets.inactive.weak_bg_fill = ov_card2();
-        v.widgets.inactive.rounding = Rounding::same(9.0);
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, ov_stroke());
-        v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, OV_TEXT);
-        v.widgets.hovered.bg_fill = theme::mix(ov_card2(), acc, 0.30);
-        v.widgets.hovered.weak_bg_fill = theme::mix(ov_card2(), acc, 0.24);
-        v.widgets.hovered.rounding = Rounding::same(9.0);
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, theme::with_alpha(acc, 170));
-        v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, OV_TEXT);
-        v.widgets.active.bg_fill = acc;
-        v.widgets.active.weak_bg_fill = theme::with_alpha(acc, 210);
-        v.widgets.active.rounding = Rounding::same(9.0);
-        v.widgets.active.bg_stroke = Stroke::new(1.0_f32, acc);
-        v.widgets.active.fg_stroke = Stroke::new(1.0_f32, theme::text_on(acc));
-        v.widgets.open.bg_fill = theme::with_alpha(acc, 200);
-        v.widgets.open.weak_bg_fill = theme::with_alpha(acc, 140);
-        v.widgets.open.rounding = Rounding::same(9.0);
-        v.slider_trailing_fill = true;
-        v
-    }
-
-    /// Floating, always-on-top overlay viewport that sits above the game.
-    pub fn show_overlay(&mut self, ctx: &egui::Context) {
-        let vp_id = egui::ViewportId::from_hash_of("pyre_overlay");
-        let (w, h) = (860.0_f32, 630.0_f32);
-        let mut builder = egui::ViewportBuilder::default()
-            .with_title("Pyre Overlay")
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_always_on_top()
-            .with_taskbar(false)
-            .with_resizable(false)
-            .with_inner_size([w, h])
-            .with_min_inner_size([w, h])
-            .with_max_inner_size([w, h])
-            .with_icon(std::sync::Arc::new(theme::icon_data()));
-        if let Some(r) = ctx.input(|i| i.viewport().inner_rect) {
-            let c = r.center();
-            builder = builder.with_position([(c.x - w * 0.5).max(0.0), (c.y - h * 0.5).max(0.0)]);
-        }
-        let mut keep_open = true;
-        ctx.show_viewport_immediate(vp_id, builder, |vctx, class| {
-            if class == egui::ViewportClass::Embedded {
-                return;
-            }
-            if vctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                keep_open = false;
-            }
-            if vctx.input(|i| i.viewport().close_requested()) {
-                keep_open = false;
-            }
-            vctx.set_visuals(self.overlay_visuals());
-            {
-                let mut style = (*vctx.style()).clone();
-                style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-                style.spacing.button_padding = Vec2::new(10.0, 5.0);
-                style.spacing.interact_size.y = 24.0;
-                style.spacing.window_margin = Margin::same(0.0);
-                vctx.set_style(style);
-            }
-            egui::CentralPanel::default()
-                .frame(Frame::none())
-                .show(vctx, |ui| {
-                    self.overlay_body(ui, vctx, &mut keep_open);
-                });
-        });
-        if !keep_open {
-            self.overlay_open = false;
-        }
-    }
-
-    fn overlay_body(&mut self, ui: &mut Ui, vctx: &egui::Context, keep_open: &mut bool) {
-        let acc = self.accent();
-        let acc_hi = self.accent_hi();
-        let full = ui.max_rect();
-        let p = ui.painter().clone();
-
-        // Rounded dark glass panel painted on the transparent viewport.
-        p.rect_filled(full, Rounding::same(20.0), Color32::from_rgba_unmultiplied(13, 12, 19, 246));
-        let flare = Rect::from_min_size(full.min + Vec2::new(24.0, 1.0), Vec2::new(full.width() * 0.42, 2.5));
-        theme::paint_gradient_h(&p, flare, theme::with_alpha(acc_hi, 220), Color32::TRANSPARENT);
-        p.rect_stroke(
-            full.shrink(0.75),
-            Rounding::same(20.0),
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 30)),
-        );
-
-        // Drag anywhere on the background to move the overlay.
-        let drag = ui.interact(full, egui::Id::new("pyre_overlay_drag"), Sense::click_and_drag());
-        if drag.drag_started() {
-            vctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
-
-        Frame::none().inner_margin(Margin::same(20.0)).show(ui, |ui| {
-            // ---- header
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                let (ir, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-                theme::paint_texture(ui.painter(), ir, &self.art.icon);
-                ui.label(RichText::new("PYRE").font(theme::bold(22.0)).color(Color32::WHITE));
-                Frame::none()
-                    .fill(theme::with_alpha(acc, 46))
-                    .stroke(Stroke::new(1.0_f32, theme::with_alpha(acc, 145)))
-                    .rounding(Rounding::same(9.0))
-                    .inner_margin(Margin::symmetric(8.0, 4.0))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("IN-GAME OVERLAY").font(theme::semi(10.0)).color(acc_hi));
-                    });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add(egui::Button::new(RichText::new("Close").font(theme::semi(12.0))))
-                        .clicked()
-                    {
-                        *keep_open = false;
-                    }
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("Right Shift or Esc").font(theme::semi(11.0)).color(OV_FAINT));
-                });
-            });
-            ui.add_space(12.0);
-
-            // ---- HUD tiles
-            let avail = ui.available_width();
-            let gap = 8.0;
-            let tile_w = ((avail - gap * 5.0) / 6.0).max(60.0);
-            let (hud_rect, _) = ui.allocate_exact_size(Vec2::new(avail, 60.0), Sense::hover());
-            let hp = ui.painter().clone();
-            let fps_val = if self.cfg.max_fps == 0 {
-                "Unlimited".to_string()
-            } else {
-                self.cfg.max_fps.to_string()
-            };
-            let stats: [(&str, String); 5] = [
-                ("HEAP", format!("{} MB", self.cfg.ram_mb)),
-                ("GC", gc_short_ov(self.cfg.gc).to_string()),
-                ("RENDER", format!("{} chunks", self.cfg.render_distance)),
-                ("FPS CAP", fps_val),
-                ("MODS", format!("{}", self.installed("mod").len())),
-            ];
-            for (i, (label, value)) in stats.iter().enumerate() {
-                let tr = Rect::from_min_size(
-                    Pos2::new(hud_rect.left() + i as f32 * (tile_w + gap), hud_rect.top()),
-                    Vec2::new(tile_w, 60.0),
-                );
-                hp.rect_filled(tr, Rounding::same(12.0), ov_card());
-                hp.rect_stroke(tr.shrink(0.5), Rounding::same(12.0), Stroke::new(1.0_f32, ov_stroke()));
-                hp.text(Pos2::new(tr.left() + 12.0, tr.top() + 10.0), Align2::LEFT_TOP, *label, theme::semi(9.5), OV_FAINT);
-                hp.text(Pos2::new(tr.left() + 12.0, tr.bottom() - 11.0), Align2::LEFT_BOTTOM, value, theme::semi(15.5), Color32::WHITE);
-            }
-            let pr = Rect::from_min_size(
-                Pos2::new(hud_rect.left() + 5.0 * (tile_w + gap), hud_rect.top()),
-                Vec2::new(tile_w, 60.0),
-            );
-            let presp = ui.interact(pr, egui::Id::new("pyre_ov_profile"), Sense::click());
-            if presp.hovered() {
-                hp.rect_filled(pr, Rounding::same(12.0), theme::with_alpha(acc, 46));
-                hp.rect_stroke(pr.shrink(0.5), Rounding::same(12.0), Stroke::new(1.0_f32, theme::with_alpha(acc, 170)));
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            } else {
-                hp.rect_filled(pr, Rounding::same(12.0), ov_card());
-                hp.rect_stroke(pr.shrink(0.5), Rounding::same(12.0), Stroke::new(1.0_f32, ov_stroke()));
-            }
-            hp.text(Pos2::new(pr.left() + 12.0, pr.top() + 10.0), Align2::LEFT_TOP, "PROFILE · CLICK", theme::semi(9.5), OV_FAINT);
-            hp.text(Pos2::new(pr.left() + 12.0, pr.bottom() - 11.0), Align2::LEFT_BOTTOM, self.profile.label(), theme::semi(15.5), Color32::WHITE);
-            if presp.clicked() {
-                let next = match self.profile {
-                    Profile::Java => Profile::Rust,
-                    Profile::Rust => Profile::Bedrock,
-                    Profile::Bedrock => Profile::RustBedrock,
-                    Profile::RustBedrock => Profile::Java,
-                };
-                self.profile = next;
-                self.cfg.last_profile = next.key().to_string();
-            }
-
-            // ---- controls
-            ui.add_space(12.0);
-            ui.columns(2, |cols| {
-                cols[0].spacing_mut().item_spacing.y = 6.0;
-                cols[1].spacing_mut().item_spacing.y = 6.0;
-
-                Frame::none()
-                    .fill(ov_card())
-                    .stroke(Stroke::new(1.0_f32, ov_stroke()))
-                    .rounding(Rounding::same(16.0))
-                    .inner_margin(Margin::same(14.0))
-                    .show(&mut cols[0], |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new("PERFORMANCE").font(theme::semi(10.5)).color(acc_hi));
-                        ui.add_space(2.0);
-                        ui.add(
-                            egui::Slider::new(&mut self.cfg.ram_mb, 512..=32768)
-                                .step_by(256.0)
-                                .text("Heap (MB)"),
-                        );
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("GC preset").size(13.0).color(OV_DIM));
-                            egui::ComboBox::from_id_salt("ov_gc")
-                                .selected_text(self.cfg.gc.label())
-                                .width(210.0)
-                                .show_ui(ui, |ui| {
-                                    for g in GcPreset::ALL {
-                                        ui.selectable_value(&mut self.cfg.gc, g, g.label());
-                                    }
-                                });
-                        });
-                        ui.add(egui::Slider::new(&mut self.cfg.render_distance, 2..=32).text("Render distance"));
-                        ui.add(egui::Slider::new(&mut self.cfg.simulation_distance, 5..=32).text("Simulation distance"));
-                        ui.add(egui::Slider::new(&mut self.cfg.max_fps, 0..=480).text("Max FPS (0 = unlimited)"));
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Particles").size(13.0).color(OV_DIM));
-                            ui.selectable_value(&mut self.cfg.particles, 0, "Minimal");
-                            ui.selectable_value(&mut self.cfg.particles, 1, "Decreased");
-                            ui.selectable_value(&mut self.cfg.particles, 2, "All");
-                        });
-                        ui.checkbox(&mut self.cfg.graphics_fast, RichText::new("Graphics: Fast").size(13.0));
-                        ui.checkbox(&mut self.cfg.entity_shadows, RichText::new("Entity shadows").size(13.0));
-                        ui.checkbox(&mut self.cfg.enable_vsync, RichText::new("VSync").size(13.0));
-                        ui.checkbox(&mut self.cfg.apply_options, RichText::new("Merge options.txt on launch").size(13.0));
-                    });
-
-                Frame::none()
-                    .fill(ov_card())
-                    .stroke(Stroke::new(1.0_f32, ov_stroke()))
-                    .rounding(Rounding::same(16.0))
-                    .inner_margin(Margin::same(14.0))
-                    .show(&mut cols[1], |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new("TUNING & LOOK").font(theme::semi(10.5)).color(acc_hi));
-                        ui.add_space(2.0);
-                        ui.checkbox(&mut self.cfg.always_pretouch, RichText::new("AlwaysPreTouch").size(13.0));
-                        ui.checkbox(&mut self.cfg.string_dedup, RichText::new("String dedup").size(13.0));
-                        ui.checkbox(&mut self.cfg.auto_perf_pack, RichText::new("Auto-install FPS pack on first Fabric launch").size(13.0));
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.cfg.dark, RichText::new("Dark theme").size(13.0));
-                            ui.checkbox(&mut self.cfg.compact, RichText::new("Compact").size(13.0));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.cfg.custom_res, RichText::new("Custom resolution").size(13.0));
-                            if self.cfg.custom_res {
-                                ui.add(egui::DragValue::new(&mut self.cfg.res_w).range(320..=7680).prefix("W "));
-                                ui.add(egui::DragValue::new(&mut self.cfg.res_h).range(240..=4320).prefix("H "));
-                            }
-                        });
-                        ui.add(egui::Slider::new(&mut self.cfg.font_scale, 0.8..=1.35).text("UI scale"));
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Accent").size(13.0).color(OV_DIM));
-                            for rgb in ACCENT_PRESETS {
-                                let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(19.0), Sense::click());
-                                ui.painter().rect_filled(rect, Rounding::same(6.0), col);
-                                if self.cfg.accent == rgb {
-                                    ui.painter().rect_stroke(
-                                        rect.expand(2.0),
-                                        Rounding::same(8.0),
-                                        Stroke::new(1.8_f32, Color32::WHITE),
-                                    );
-                                }
-                                if resp.clicked() {
-                                    self.cfg.accent = rgb;
-                                }
-                                if resp.hovered() {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                            }
-                            ui.color_edit_button_srgb(&mut self.cfg.accent);
-                        });
-                        ui.add_space(4.0);
-                        let st = theme::ButtonStyle {
-                            top: acc_hi,
-                            bottom: acc,
-                            text: theme::text_on(acc),
-                            radius: 10.0,
-                            height: 36.0,
-                            width: 0.0,
-                            glow: false,
-                        };
-                        if theme::gradient_button(ui, "Install FPS Pack", self.busy.is_none(), &st, ov_card2(), OV_FAINT)
-                            .clicked()
-                        {
-                            self.install_fps_pack_action(vctx);
-                        }
-                    });
-            });
-
-            // ---- footer
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Toggles above windowed / borderless Minecraft · Changes apply on next launch")
-                        .font(theme::semi(11.0))
-                        .color(OV_FAINT),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let st = theme::ButtonStyle {
-                        top: acc_hi,
-                        bottom: acc,
-                        text: theme::text_on(acc),
-                        radius: 11.0,
-                        height: 36.0,
-                        width: 168.0,
-                        glow: true,
-                    };
-                    if theme::gradient_button(ui, "Back to game", true, &st, ov_card2(), OV_FAINT).clicked() {
-                        *keep_open = false;
-                    }
-                });
-            });
-        });
     }
 
     // ----- Microsoft sign-in modal ------------------------------------------

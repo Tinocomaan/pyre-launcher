@@ -195,14 +195,6 @@ pub fn paint_gradient_v(painter: &Painter, rect: Rect, top: Color32, bottom: Col
     );
 }
 
-pub fn paint_gradient_h(painter: &Painter, rect: Rect, left: Color32, right: Color32) {
-    quad(
-        painter,
-        [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()],
-        [left, right, right, left],
-    );
-}
-
 /// Vertical gradient clipped to a rounded rectangle.
 pub fn paint_gradient_rounded(painter: &Painter, rect: Rect, radius: f32, top: Color32, bottom: Color32) {
     let r = radius.min(rect.height() * 0.5).min(rect.width() * 0.5);

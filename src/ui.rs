@@ -1,4 +1,4 @@
-use crate::app::{Profile, PyreApp, Tab};
+use crate::app::{Profile, PyreApp, Tab, UpdateState};
 use crate::bedrock_store;
 use crate::cinnabar;
 use crate::config::GcPreset;
@@ -7,6 +7,7 @@ use crate::horizon_store;
 use crate::modpacks;
 use crate::mods;
 use crate::theme;
+use crate::updater;
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Frame, Layout, Margin, Pos2, Rect, RichText, Rounding,
     ScrollArea, Sense, Stroke, Ui, Vec2,
@@ -94,9 +95,15 @@ impl PyreApp {
         let stroke = self.stroke();
         let text = self.text_col();
         let mut clicked: Option<Tab> = None;
+        let mut start_update = false;
         let current = self.tab;
         let online = self.session.user_type == "msa";
-        let update_info = self.update_state.available().cloned();
+        let update_info = self.pending_update.clone();
+        let update_progress = match &self.update_state {
+            UpdateState::Downloading { progress, .. } => Some(*progress),
+            _ => None,
+        };
+        let relaunching = self.relaunching;
         let session_label = if online {
             format!("MS · {}", self.session.name)
         } else {
@@ -158,9 +165,15 @@ impl PyreApp {
                             });
                         if let Some(info) = &update_info {
                             ui.add_space(6.0);
-                            let label = format!("Update {}", info.version);
+                            let label = if relaunching {
+                                "Restarting...".to_string()
+                            } else if let Some(p) = update_progress {
+                                format!("Updating {}%", (p * 100.0).round() as i32)
+                            } else {
+                                format!("Update {}", info.version)
+                            };
                             let galley = ui.painter().layout_no_wrap(
-                                label.clone(),
+                                label,
                                 theme::semi(11.5),
                                 text,
                             );
@@ -195,8 +208,13 @@ impl PyreApp {
                             if hovered {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
-                            if resp.clicked() {
-                                clicked = Some(Tab::Settings);
+                            let resp = resp.on_hover_text(if update_progress.is_some() {
+                                "Downloading and staging the update; Pyre restarts automatically."
+                            } else {
+                                "Download Pyre, verify it, and restart into the new version."
+                            });
+                            if resp.clicked() && update_progress.is_none() && !relaunching {
+                                start_update = true;
                             }
                         }
                     });
@@ -207,6 +225,9 @@ impl PyreApp {
                     Stroke::new(1.0_f32, stroke),
                 );
             });
+        if start_update {
+            self.begin_update(ctx);
+        }
         if let Some(t) = clicked {
             self.on_tab_click(t, ctx);
         }
@@ -215,18 +236,11 @@ impl PyreApp {
     pub fn ui_status_bar(&mut self, ctx: &egui::Context) {
         let bg = self.nav_bg();
         let dim = self.text_dim();
-        let faint = self.text_faint();
         let acc = self.accent();
         let stroke = self.stroke();
         let busy = self.busy.clone();
         let status = self.status.clone();
         let progress = self.progress;
-        let overlay_open = self.overlay_open;
-        let rshift_hint = if overlay_open {
-            "Right Shift · close overlay"
-        } else {
-            "Right Shift · in-game overlay"
-        };
         egui::TopBottomPanel::bottom("pyre_status")
             .frame(
                 Frame::none()
@@ -267,17 +281,6 @@ impl PyreApp {
                             .color(dim),
                         );
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(rshift_hint).font(theme::semi(11.5)).color(faint));
-                        if overlay_open {
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new("OVERLAY ON")
-                                    .font(theme::semi(10.5))
-                                    .color(acc),
-                            );
-                        }
-                    });
                 });
             });
     }
@@ -328,6 +331,7 @@ impl PyreApp {
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                self.update_banner(ui, ctx);
                 self.hero_banner(ui);
 
                 ui.add_space(10.0);
@@ -381,6 +385,147 @@ impl PyreApp {
                 });
                 ui.add_space(10.0);
             });
+    }
+
+    /// Prominent one-click launcher update card above the Play hero.
+    fn update_banner(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let Some(info) = self.pending_update.clone() else {
+            return;
+        };
+        let downloading = match &self.update_state {
+            UpdateState::Downloading { progress, .. } => Some(*progress),
+            _ => None,
+        };
+        let failure = match &self.update_state {
+            UpdateState::Error(e) => Some(e.clone()),
+            _ => None,
+        };
+        let acc = self.accent();
+        let dark = self.cfg.dark;
+        let text = self.text_col();
+        let dim = self.text_dim();
+        let faint = self.text_faint();
+        let relaunching = self.relaunching;
+        let mut start_update = false;
+        Frame::none()
+            .fill(theme::with_alpha(acc, if dark { 26 } else { 16 }))
+            .stroke(Stroke::new(
+                1.2_f32,
+                theme::with_alpha(acc, if dark { 150 } else { 120 }),
+            ))
+            .rounding(Rounding::same(16.0))
+            .inner_margin(Margin::symmetric(16.0, 12.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    Frame::none()
+                        .fill(theme::with_alpha(acc, 36))
+                        .stroke(Stroke::new(1.0_f32, theme::with_alpha(acc, 120)))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(8.0, 3.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("LAUNCHER UPDATE")
+                                    .font(theme::semi(9.5))
+                                    .color(acc),
+                            );
+                        });
+                    ui.label(
+                        RichText::new(format!(
+                            "Pyre {} is ready — you're on v{}",
+                            info.version,
+                            updater::current_version()
+                        ))
+                        .font(theme::semi(14.5))
+                        .color(text),
+                    );
+                });
+                ui.add_space(3.0);
+                if let Some(p) = downloading {
+                    ui.label(
+                        RichText::new(if relaunching {
+                            format!(
+                                "Restarting Pyre into v{}... the window closes while the update helper swaps the app.",
+                                info.version
+                            )
+                        } else {
+                            format!(
+                                "Downloading Pyre {} ({:.1} MB) and verifying its SHA-256... Pyre restarts automatically when ready.",
+                                info.version,
+                                info.size as f64 / (1024.0 * 1024.0)
+                            )
+                        })
+                        .size(12.0)
+                        .color(dim),
+                    );
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::ProgressBar::new(p as f32)
+                            .animate(true)
+                            .desired_height(6.0)
+                            .fill(acc),
+                    );
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
+                        let st = theme::ButtonStyle {
+                            top: self.accent_hi(),
+                            bottom: acc,
+                            text: theme::text_on(acc),
+                            radius: 10.0,
+                            height: 36.0,
+                            width: 190.0,
+                            glow: true,
+                        };
+                        let label = if failure.is_some() {
+                            format!("Retry update to {} & restart", info.version)
+                        } else {
+                            format!("Update to {} & restart", info.version)
+                        };
+                        if theme::gradient_button(
+                            ui,
+                            &label,
+                            !relaunching,
+                            &st,
+                            self.card_bg2(),
+                            faint,
+                        )
+                        .clicked()
+                        {
+                            start_update = true;
+                        }
+                        if let Some(e) = &failure {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Last attempt failed: {e}. Pyre keeps running on v{}.",
+                                    updater::current_version()
+                                ))
+                                .size(12.0)
+                                .color(self.err_col()),
+                            );
+                        } else {
+                            let mut note = format!(
+                                "{} · {:.1} MB · one click installs it in place",
+                                info.asset_name,
+                                info.size as f64 / (1024.0 * 1024.0)
+                            );
+                            if !info.notes.is_empty() {
+                                let short: String = info.notes.chars().take(96).collect();
+                                note.push_str(&format!(" · {short}"));
+                            }
+                            ui.add(
+                                egui::Label::new(RichText::new(note).size(11.5).color(dim))
+                                    .wrap(),
+                            );
+                        }
+                    });
+                }
+            });
+        if start_update {
+            self.begin_update(ctx);
+        }
+        ui.add_space(10.0);
     }
 
     fn hero_banner(&mut self, ui: &mut Ui) {
@@ -1055,7 +1200,6 @@ impl PyreApp {
     fn tips_card(&mut self, ui: &mut Ui) {
         let acc = self.accent();
         let dim = self.text_dim();
-        let text = self.text_col();
         Frame::none()
             .fill(self.card_bg())
             .stroke(Stroke::new(1.0_f32, self.stroke()))
@@ -1063,34 +1207,6 @@ impl PyreApp {
             .inner_margin(Margin::same(18.0))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("IN-GAME OVERLAY").font(theme::semi(11.0)).color(acc));
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                    Frame::none()
-                        .fill(self.card_bg2())
-                        .stroke(Stroke::new(1.0_f32, self.stroke()))
-                        .rounding(Rounding::same(7.0))
-                        .inner_margin(Margin::symmetric(8.0, 4.0))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("Right Shift")
-                                    .font(FontId::monospace(12.0))
-                                    .color(text),
-                            );
-                        });
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new("opens a floating, always-on-top overlay above windowed or borderless Minecraft — tune RAM, GC, render distance and FPS without alt-tabbing.")
-                                .size(12.5)
-                                .color(dim),
-                        )
-                        .wrap(),
-                    );
-                });
-                ui.add_space(10.0);
-                self.hairline(ui);
-                ui.add_space(8.0);
                 ui.label(RichText::new("TWO RUST EDITIONS, BUILT IN").font(theme::semi(11.0)).color(acc));
                 ui.add_space(4.0);
                 for line in [
@@ -1311,12 +1427,9 @@ impl PyreApp {
         let faint = self.text_faint();
         let acc = self.accent();
 
-        ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.label(RichText::new(title).font(theme::bold(26.0)).color(text));
-                ui.add(egui::Label::new(RichText::new(blurb).size(13.0).color(dim)).wrap());
-                ui.add_space(10.0);
+        ui.label(RichText::new(title).font(theme::bold(26.0)).color(text));
+        ui.add(egui::Label::new(RichText::new(blurb).size(13.0).color(dim)).wrap());
+        ui.add_space(10.0);
 
                 // ---- search toolbar
                 Frame::none()
@@ -1464,100 +1577,30 @@ impl PyreApp {
                 }
                 ui.add_space(12.0);
 
-                // ---- installed files
-                let installed = self.installed(kind);
-                Frame::none()
-                    .fill(self.card_bg())
-                    .stroke(Stroke::new(1.0_f32, self.stroke()))
-                    .rounding(Rounding::same(16.0))
-                    .inner_margin(Margin::same(14.0))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            let heading = if kind == "bedrock" {
-                                "BEDROCK LIBRARY"
-                            } else if horizon_mode {
-                                "INSTALLED IN HORIZON HOME"
-                            } else {
-                                "INSTALLED"
-                            };
-                            ui.label(
-                                RichText::new(format!("{heading} ({})", installed.len()))
-                                    .font(theme::semi(11.0))
-                                    .color(acc),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add(egui::Button::new(
-                                        RichText::new("Open folder").font(theme::semi(12.0)),
-                                    ))
-                                    .clicked()
-                                {
-                                    let dir = if kind == "bedrock" {
-                                        self.paths.bedrock_library()
-                                    } else {
-                                        self.content_dir(kind)
-                                    };
-                                    self.open_folder(&dir);
-                                }
-                            });
-                        });
-                        ui.add_space(2.0);
-                        let mut to_remove: Option<String> = None;
-                        let mut to_open: Option<String> = None;
-                        if installed.is_empty() {
-                            let empty = if kind == "bedrock" {
-                                "The Bedrock library is empty. Search the catalog below and press Install."
-                            } else {
-                                "Nothing installed yet. Grab something below."
-                            };
-                            ui.label(RichText::new(empty).size(12.0).color(dim));
-                        } else {
-                            for (i, f) in installed.iter().enumerate() {
-                                if i > 0 {
-                                    ui.add_space(4.0);
-                                    self.hairline(ui);
-                                    ui.add_space(4.0);
-                                }
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 7.0;
-                                    let (r, _) =
-                                        ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                                    ui.painter().circle_filled(r.center(), 2.6, acc);
-                                    ui.label(
-                                        RichText::new(f)
-                                            .font(FontId::monospace(12.5))
-                                            .color(text),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui
-                                            .small_button(RichText::new("Remove").size(12.0))
-                                            .clicked()
-                                        {
-                                            to_remove = Some(f.clone());
-                                        }
-                                        if kind == "bedrock"
-                                            && ui
-                                                .small_button(RichText::new("Open").size(12.0))
-                                                .on_hover_text(
-                                                    "Hand this package to Minecraft's importer",
-                                                )
-                                                .clicked()
-                                        {
-                                            to_open = Some(f.clone());
-                                        }
-                                    });
-                                });
-                            }
-                        }
-                        if let Some(f) = to_open {
-                            self.open_bedrock_package(&f);
-                        }
-                        if let Some(f) = to_remove {
-                            self.remove_installed(kind, &f);
-                        }
-                    });
-                ui.add_space(12.0);
+                // ---- two columns: search results on the left, installed sidebar right
+                let avail = ui.available_size();
+                let gap = 12.0;
+                let sidebar_w = if horizon_mode || kind == "bedrock" {
+                    300.0
+                } else if kind == "mod" {
+                    336.0
+                } else {
+                    280.0
+                };
+                let results_w = (avail.x - sidebar_w - gap).max(320.0);
+                let results_h = avail.y.max(240.0);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(results_w, results_h),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(results_w);
+                            ScrollArea::vertical()
+                                .id_salt(format!("pyre_results_{kind}"))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
 
                 // ---- results
                 if self.results.is_empty() && !self.searching {
@@ -1784,7 +1827,349 @@ impl PyreApp {
                         .font(theme::semi(11.0))
                         .color(faint),
                 );
+                                });
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(sidebar_w, results_h),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(sidebar_w);
+                            ScrollArea::vertical()
+                                .id_salt(format!("pyre_installed_{kind}"))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    self.installed_sidebar(ui, ctx, kind, horizon_mode);
+                                });
+                        },
+                    );
+                });
+    }
+
+    /// Right-hand installed-files card beside search results. For Java mods it
+    /// carries update detection results, Update all and per-mod Update buttons.
+    fn installed_sidebar(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        kind: &str,
+        horizon_mode: bool,
+    ) {
+        let installed = self.installed(kind);
+        let mod_mode = kind == "mod" && !horizon_mode;
+        let updates = if mod_mode {
+            self.current_mod_updates().to_vec()
+        } else {
+            Vec::new()
+        };
+        let update_names: Vec<String> = updates.iter().map(|u| u.file_name.clone()).collect();
+        let acc = self.accent();
+        let acc_hi = self.accent_hi();
+        let text = self.text_col();
+        let dim = self.text_dim();
+        let faint = self.text_faint();
+        let ok = self.ok_col();
+        let warn = self.warn_col();
+        let busy = self.busy.is_some();
+        let checking = self.mod_checking;
+        let check_error = self.mod_check_error.clone();
+        let mc_version = self.java_mc_version();
+        let mut to_remove: Option<String> = None;
+        let mut to_open: Option<String> = None;
+        let mut to_update: Option<String> = None;
+        let mut update_all = false;
+        let mut recheck = false;
+        let mut open_folder = false;
+
+        Frame::none()
+            .fill(self.card_bg())
+            .stroke(Stroke::new(1.0_f32, self.stroke()))
+            .rounding(Rounding::same(16.0))
+            .inner_margin(Margin::same(14.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let heading = if kind == "bedrock" {
+                        "BEDROCK LIBRARY"
+                    } else if horizon_mode {
+                        "INSTALLED IN HORIZON HOME"
+                    } else {
+                        "INSTALLED"
+                    };
+                    ui.label(
+                        RichText::new(format!("{heading} ({})", installed.len()))
+                            .font(theme::semi(11.0))
+                            .color(acc),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new(
+                                RichText::new("Open folder").font(theme::semi(11.5)),
+                            ))
+                            .clicked()
+                        {
+                            open_folder = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+
+                if mod_mode {
+                    if !updates.is_empty() {
+                        Frame::none()
+                            .fill(theme::with_alpha(acc, 22))
+                            .stroke(Stroke::new(1.0_f32, theme::with_alpha(acc, 120)))
+                            .rounding(Rounding::same(12.0))
+                            .inner_margin(Margin::same(10.0))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} UPDATE{} AVAILABLE",
+                                        updates.len(),
+                                        if updates.len() == 1 { "" } else { "S" }
+                                    ))
+                                    .font(theme::semi(10.5))
+                                    .color(ok),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Newer compatible builds for Minecraft {mc_version}."
+                                    ))
+                                    .size(11.5)
+                                    .color(dim),
+                                );
+                                ui.add_space(6.0);
+                                let st = theme::ButtonStyle {
+                                    top: acc_hi,
+                                    bottom: acc,
+                                    text: theme::text_on(acc),
+                                    radius: 9.0,
+                                    height: 32.0,
+                                    width: 0.0,
+                                    glow: false,
+                                };
+                                if theme::gradient_button(
+                                    ui,
+                                    &format!("Update all ({})", updates.len()),
+                                    !busy,
+                                    &st,
+                                    self.card_bg2(),
+                                    faint,
+                                )
+                                .clicked()
+                                {
+                                    update_all = true;
+                                }
+                            });
+                        ui.add_space(6.0);
+                    } else if checking {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Checking installed mods for updates...")
+                                    .size(11.5)
+                                    .color(dim),
+                            );
+                        });
+                    } else if let Some(err) = &check_error {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Update check failed: {err}"))
+                                    .size(11.5)
+                                    .color(warn),
+                            )
+                            .wrap(),
+                        );
+                    } else if !mc_version.trim().is_empty() {
+                        ui.label(
+                            RichText::new(format!(
+                                "All mods match the latest builds for Minecraft {mc_version}."
+                            ))
+                            .size(11.5)
+                            .color(dim),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !checking,
+                                egui::Button::new(RichText::new("Check again").size(11.5)),
+                            )
+                            .on_hover_text(
+                                "Re-scan installed jars against Modrinth and CurseForge",
+                            )
+                            .clicked()
+                        {
+                            recheck = true;
+                        }
+                        if checking {
+                            ui.label(RichText::new("checking...").size(11.0).color(faint));
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+
+                if installed.is_empty() {
+                    let empty = if kind == "bedrock" {
+                        "The Bedrock library is empty. Search the catalog and press Install."
+                    } else {
+                        "Nothing installed yet. Grab something from the results."
+                    };
+                    ui.add(
+                        egui::Label::new(RichText::new(empty).size(12.0).color(dim)).wrap(),
+                    );
+                } else {
+                    for (i, f) in installed.iter().enumerate() {
+                        if i > 0 {
+                            ui.add_space(6.0);
+                            self.hairline(ui);
+                            ui.add_space(6.0);
+                        }
+                        let upd = if mod_mode && update_names.iter().any(|n| n == f) {
+                            updates.iter().find(|u| &u.file_name == f)
+                        } else {
+                            None
+                        };
+                        let inline_remove = !mod_mode || upd.is_none();
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (r, _) =
+                                ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                            ui.painter().circle_filled(
+                                r.center(),
+                                2.6,
+                                if upd.is_some() { ok } else { acc },
+                            );
+                            let name_label = egui::Label::new(
+                                RichText::new(f)
+                                    .font(FontId::monospace(11.5))
+                                    .color(text),
+                            )
+                            .truncate();
+                            if inline_remove {
+                                let btn_w = if kind == "bedrock" { 104.0 } else { 62.0 };
+                                let label_w =
+                                    (ui.available_width() - btn_w).max(72.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(label_w, 20.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.add(name_label);
+                                    },
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    if ui
+                                        .add_enabled(
+                                            !busy || !mod_mode,
+                                            egui::Button::new(
+                                                RichText::new("Remove").size(11.0),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        to_remove = Some(f.clone());
+                                    }
+                                    if kind == "bedrock"
+                                        && ui
+                                            .add(egui::Button::new(
+                                                RichText::new("Open").size(11.0),
+                                            ))
+                                            .on_hover_text(
+                                                "Hand this package to Minecraft's importer",
+                                            )
+                                            .clicked()
+                                    {
+                                        to_open = Some(f.clone());
+                                    }
+                                });
+                            } else {
+                                ui.add(name_label);
+                            }
+                        });
+                        if mod_mode {
+                            if let Some(u) = upd {
+                                let change = if u.current_version.trim().is_empty() {
+                                    format!("New build: {}", u.latest_version_name)
+                                } else {
+                                    format!(
+                                        "{} -> {}",
+                                        u.current_version, u.latest_version_name
+                                    )
+                                };
+                                ui.add_space(1.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&change)
+                                            .font(theme::semi(11.0))
+                                            .color(ok),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(format!("{} · {change}", u.title));
+                                ui.add_space(3.0);
+                                ui.horizontal(|ui| {
+                                    let btn = egui::Button::new(
+                                        RichText::new("Update")
+                                            .font(theme::semi(11.5))
+                                            .color(theme::text_on(acc)),
+                                    )
+                                    .fill(acc)
+                                    .rounding(Rounding::same(7.0))
+                                    .min_size(Vec2::new(66.0, 24.0));
+                                    if ui
+                                        .add_enabled(!busy, btn)
+                                        .on_hover_text(format!(
+                                            "Replace with {} ({})",
+                                            u.latest_version_name, u.latest_channel
+                                        ))
+                                        .clicked()
+                                    {
+                                        to_update = Some(f.clone());
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !busy,
+                                            egui::Button::new(
+                                                RichText::new("Remove").size(11.0),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        to_remove = Some(f.clone());
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
             });
+        if let Some(f) = to_open {
+            self.open_bedrock_package(&f);
+        }
+        if let Some(f) = to_update {
+            self.update_single_mod(ctx, &f);
+        }
+        if update_all {
+            self.update_all_mods(ctx);
+        }
+        if recheck {
+            self.spawn_mod_update_check(ctx);
+        }
+        if let Some(f) = to_remove {
+            self.remove_installed(kind, &f);
+        }
+        if open_folder {
+            let dir = if kind == "bedrock" {
+                self.paths.bedrock_library()
+            } else {
+                self.content_dir(kind)
+            };
+            self.open_folder(&dir);
+        }
     }
 
     // ----- Modpacks tab ----------------------------------------------------

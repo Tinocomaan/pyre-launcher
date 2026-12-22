@@ -1,9 +1,9 @@
 [package]
 name = "pyre"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.80"
-description = "Pyre - a Rust-native Minecraft launcher with Modrinth + CurseForge, resource packs, FPS tuning and a Right Shift quick panel."
+description = "Pyre - a Rust-native Minecraft launcher with Modrinth + CurseForge, resource packs, FPS tuning and one-click updates."
 
 [dependencies]
 eframe = "0.29.1"
@@ -16,7 +16,6 @@ base64 = "0.22"
 hex = "0.4"
 md5 = "0.7"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
-device_query = "4"
 dirs = "5"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 
