@@ -702,31 +702,406 @@ pub fn install(
     ))
 }
 
-/// A carried folder mod from the porter: `horizon-mods/<mod_id>/` with
-/// `horizon-mod.toml` and its `assets/` and `data/`.
-pub fn install_carried(home: &Path, carry_dir: &Path, mod_id: &str) -> Result<PathBuf, String> {
-    if !safe_id(mod_id) {
+const HMOD_MANIFEST: &str = "horizon-mod.toml";
+const HMOD_MANIFEST_LIMIT: u64 = 1 << 20;
+const HMOD_ENTRY_LIMIT: u64 = 16 << 20;
+const HMOD_TOTAL_LIMIT: u64 = 512 << 20;
+const HMOD_MAX_ENTRIES: usize = 1 << 18;
+const HMOD_RESERVED_NAMESPACES: [&str; 3] = ["minecraft", "c", "horizon"];
+const HMOD_LEGACY_PATHS: [&str; 4] = ["horizon-native.json", "horizon-mixin.toml", "native", "rust"];
+
+fn hmod_reserved_device(stem: &str) -> bool {
+    let stem = stem.to_ascii_lowercase();
+    matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+        || (stem.len() == 4
+            && (stem.starts_with("com") || stem.starts_with("lpt"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+}
+
+fn hmod_part_problem(part: &str) -> Option<&'static str> {
+    let stem = part.split('.').next().unwrap_or(part).trim_end_matches(' ');
+    let superscript = ["com", "lpt"].iter().any(|device| {
+        stem.to_ascii_lowercase()
+            .strip_prefix(device)
+            .is_some_and(|n| ["1", "2", "3", "\u{00b9}", "\u{00b2}", "\u{00b3}"].contains(&n))
+    });
+    if part.ends_with(['.', ' ']) {
+        Some("no part of an entry name may end in a dot or space")
+    } else if part.contains('~') {
+        Some("entry names may not hold `~`")
+    } else if hmod_reserved_device(stem) || superscript {
+        Some("no part of an entry name may be a Windows device name")
+    } else if part.len() > 255 {
+        Some("no part of an entry name may be longer than 255 bytes")
+    } else {
+        None
+    }
+}
+
+fn hmod_plain_path(name: &str) -> Result<(), String> {
+    if !name.is_ascii() {
+        return Err(format!("invalid package path {name:?}: entry names must be ASCII"));
+    }
+    if name.starts_with('/') || name.contains(['\\', ':']) {
+        return Err(format!("invalid package path {name:?}: relative `/` paths only"));
+    }
+    for part in name.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(format!("invalid package path {name:?}: empty, `.` or `..` part"));
+        }
+        if let Some(why) = hmod_part_problem(part) {
+            return Err(format!("invalid package path {name:?}: {why}"));
+        }
+    }
+    Ok(())
+}
+
+fn hmod_content_path(name: &str) -> Result<(), String> {
+    let mut parts = name.split('/');
+    if !matches!(parts.next(), Some("assets" | "data")) {
+        return Err(format!("{name:?} is not a plain assets/ or data/ path"));
+    }
+    let mut count = 0usize;
+    for part in parts {
+        count += 1;
+        let chars_ok = part
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-".contains(&b));
+        if part.is_empty() || part.ends_with('.') || !chars_ok {
+            return Err(format!("{name:?} is not a plain assets/ or data/ path"));
+        }
+        if let Some(why) = hmod_part_problem(part) {
+            return Err(format!("{name:?}: {why}"));
+        }
+    }
+    if count < 2 {
+        return Err(format!("{name:?} is not a plain assets/ or data/ path"));
+    }
+    Ok(())
+}
+
+fn hmod_namespace_allowed(name: &str, id: &str, namespaces: &[String]) -> bool {
+    let mut parts = name.splitn(3, '/');
+    let (top, ns, rest) = (
+        parts.next().unwrap_or(""),
+        parts.next().unwrap_or(""),
+        parts.next().unwrap_or(""),
+    );
+    let owned = ns == id || namespaces.iter().any(|n| n == ns);
+    let shared_tag = top == "data" && matches!(ns, "minecraft" | "c") && rest.starts_with("tags/");
+    let atlas = top == "assets" && ns == "minecraft" && rest.starts_with("atlases/") && rest.ends_with(".json");
+    let item_def = top == "assets"
+        && ns == "minecraft"
+        && rest
+            .strip_prefix("items/")
+            .and_then(|f| f.strip_suffix(".json"))
+            .is_some_and(|item| {
+                !item.is_empty()
+                    && item
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            });
+    let villager = top == "data"
+        && ns == "horizon"
+        && rest
+            .strip_prefix("tags/block/villager_secondary_poi/")
+            .and_then(|f| f.strip_suffix(".json"))
+            .is_some_and(|job| {
+                !job.is_empty()
+                    && job
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            });
+    let golem = top == "data" && ns == "horizon" && rest == "tags/block/golem_heads.json";
+    owned || shared_tag || atlas || item_def || villager || golem
+}
+
+fn hmod_executable(name: &str, header: &[u8]) -> bool {
+    let extension = name
+        .rsplit(['/', '\\'])
+        .next()
+        .and_then(|n| n.rsplit_once('.'))
+        .map(|(_, ext)| ext);
+    let by_ext = extension.is_some_and(|ext| {
+        [
+            "wasm", "exe", "dll", "so", "dylib", "class", "jar", "com", "bat", "cmd", "ps1",
+        ]
+        .iter()
+        .any(|kind| ext.eq_ignore_ascii_case(kind))
+    });
+    let by_magic = matches!(
+        header.get(..4),
+        Some(
+            b"\0asm"
+                | b"\x7fELF"
+                | b"\xfe\xed\xfa\xce"
+                | b"\xce\xfa\xed\xfe"
+                | b"\xfe\xed\xfa\xcf"
+                | b"\xcf\xfa\xed\xfe"
+                | b"\xca\xfe\xba\xbe"
+                | b"\xbe\xba\xfe\xca"
+        )
+    ) || header.starts_with(b"MZ")
+        || (header.starts_with(b"#!") && header.get(2) != Some(&b'['));
+    by_ext || by_magic
+}
+
+fn hmod_toml_string(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next()? {
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
+fn hmod_toml_array(raw: &str) -> Option<Vec<String>> {
+    let inner = raw.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let mut out = Vec::new();
+    let mut chars = inner.chars().peekable();
+    loop {
+        while chars.peek().is_some_and(|c| c.is_whitespace() || *c == ',') {
+            chars.next();
+        }
+        let Some(c) = chars.peek().copied() else {
+            break;
+        };
+        if c != '"' {
+            return None;
+        }
+        let mut token = String::from("\"");
+        chars.next();
+        let mut escaped = false;
+        loop {
+            let ch = chars.next()?;
+            token.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                break;
+            }
+        }
+        out.push(hmod_toml_string(&token)?);
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        if chars.peek().is_some_and(|c| *c == ',') {
+            chars.next();
+        } else if chars.peek().is_some() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn hmod_manifest_basics(
+    text: &str,
+) -> Result<(String, String, Vec<String>, Vec<String>), String> {
+    let mut id = None;
+    let mut api = None;
+    let mut capabilities = None;
+    let mut namespaces = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        match key {
+            "id" => id = hmod_toml_string(value),
+            "api" => api = hmod_toml_string(value),
+            "capabilities" => capabilities = hmod_toml_array(value),
+            "namespaces" => namespaces = hmod_toml_array(value),
+            _ => {}
+        }
+    }
+    let id = id.ok_or("horizon-mod.toml has no string id")?;
+    let api = api.ok_or("horizon-mod.toml has no string api")?;
+    let capabilities = capabilities.unwrap_or_default();
+    if api != "0.2" {
+        return Err(format!("unsupported content API {api:?}; Horizon reads 0.2"));
+    }
+    if capabilities != ["registries"] {
+        return Err("a content mod has capabilities = [\"registries\"]".into());
+    }
+    let namespaces = namespaces.unwrap_or_default();
+    for (i, ns) in namespaces.iter().enumerate() {
+        let chars_ok = (1..=64).contains(&ns.len())
+            && ns
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-".contains(&b));
+        if !chars_ok || ns.starts_with('.') || ns.ends_with('.') {
+            return Err(format!("namespace {ns:?} is not a valid mod namespace"));
+        }
+        if HMOD_RESERVED_NAMESPACES.contains(&ns.as_str()) {
+            return Err(format!("namespace {ns} is not a mod's to claim"));
+        }
+        if *ns == id || namespaces[..i].contains(ns) {
+            return Err(format!("namespace {ns} is listed twice"));
+        }
+    }
+    Ok((id, api, capabilities, namespaces))
+}
+
+fn validate_hmod(archive: &Path, mod_id: &str) -> Result<(), String> {
+    let file = fs::File::open(archive).map_err(|e| format!("open {}: {e}", archive.display()))?;
+    let mut zip =
+        zip::ZipArchive::new(file).map_err(|e| format!("{} is not a readable .hmod: {e}", archive.display()))?;
+    if zip.len() > HMOD_MAX_ENTRIES {
+        return Err(format!("{} has too many entries", archive.display()));
+    }
+    let mut folded = std::collections::BTreeSet::new();
+    let mut manifest = None;
+    let mut total = 0u64;
+    let mut entries: Vec<(String, bool)> = Vec::new();
+    for i in 0..zip.len() {
+        let mut entry = zip
+            .by_index(i)
+            .map_err(|e| format!("read .hmod entry {i}: {e}"))?;
+        let raw = entry.name().to_string();
+        let is_dir = entry.is_dir() || raw.ends_with('/');
+        let name = raw.strip_suffix('/').unwrap_or(&raw).to_string();
+        if name.is_empty() {
+            return Err("invalid package path: empty entry name".into());
+        }
+        hmod_plain_path(&name)?;
+        if !folded.insert(name.to_ascii_lowercase()) {
+            return Err(format!("duplicate package path, ignoring case: {raw}"));
+        }
+        if HMOD_LEGACY_PATHS.contains(&name.split('/').next().unwrap_or("")) {
+            return Err(format!("{name}: unsupported package path"));
+        }
+        let mode = entry.unix_mode().unwrap_or_default();
+        if !matches!(mode & 0o170000, 0 | 0o100000) || mode & 0o111 != 0 {
+            return Err(format!("{name}: executable or unsupported file type in .hmod"));
+        }
+        if is_dir {
+            entries.push((name, true));
+            continue;
+        }
+        if entry.size() > HMOD_MANIFEST_LIMIT {
+            return Err(format!("{name} exceeds the manifest size limit"));
+        }
+        total = total
+            .checked_add(entry.size())
+            .ok_or_else(|| "content too large".to_string())?;
+        if total > HMOD_TOTAL_LIMIT {
+            return Err("content exceeds its size limit".into());
+        }
+        if name.starts_with("assets/") || name.starts_with("data/") {
+            hmod_content_path(&name)?;
+            if entry.size() > HMOD_ENTRY_LIMIT {
+                return Err(format!("{name} exceeds the content file size limit"));
+            }
+        }
+        let mut header = [0u8; 4];
+        let mut read = 0usize;
+        while read < header.len() {
+            match entry.read(&mut header[read..]) {
+                Ok(0) => break,
+                Ok(n) => read += n,
+                Err(e) => return Err(format!("{name}: {e}")),
+            }
+        }
+        if hmod_executable(&name, &header[..read]) {
+            return Err(format!("{name}: executable content is not allowed in a .hmod"));
+        }
+        if name == HMOD_MANIFEST {
+            let mut bytes = header[..read].to_vec();
+            let remaining_cap = HMOD_MANIFEST_LIMIT.saturating_sub(read as u64) + 1;
+            entry
+                .take(remaining_cap)
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("{HMOD_MANIFEST}: {e}"))?;
+            if bytes.len() as u64 > HMOD_MANIFEST_LIMIT {
+                return Err(format!("{HMOD_MANIFEST} exceeds its size limit"));
+            }
+            let text = String::from_utf8(bytes)
+                .map_err(|_| format!("{HMOD_MANIFEST} is not UTF-8"))?;
+            manifest = Some(text);
+        }
+        entries.push((name, false));
+    }
+    let manifest = manifest.ok_or("archive has no horizon-mod.toml")?;
+    let (id, _api, _caps, namespaces) = hmod_manifest_basics(&manifest)?;
+    if id != mod_id {
+        return Err(format!(
+            "horizon-mod.toml id {id:?} does not match the requested mod id {mod_id:?}"
+        ));
+    }
+    for (name, is_dir) in &entries {
+        if *is_dir || name == HMOD_MANIFEST {
+            continue;
+        }
+        if name.starts_with("assets/") || name.starts_with("data/") {
+            if !hmod_namespace_allowed(name, &id, &namespaces) {
+                return Err(format!(
+                    "{name}: outside the mod's own namespaces and the shared vanilla files a content mod may add"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Installs a ported or built content mod archive as `horizon-mods/<mod_id>.hmod`,
+/// validates it the way Horizon reads `.hmod` packages, removes any older carried
+/// folder mod of the same id, and turns the mod on in `horizon-mods.txt`.
+pub fn install_hmod(home: &Path, archive: &Path, mod_id: &str) -> Result<PathBuf, String> {
+    let id_ok = (1..=64).contains(&mod_id.len())
+        && mod_id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if !id_ok
+        || HMOD_RESERVED_NAMESPACES.contains(&mod_id)
+        || hmod_reserved_device(mod_id)
+    {
         return Err(format!("unexpected mod id {mod_id:?}"));
     }
+    validate_hmod(archive, mod_id)?;
     let root = home.join(MODS_DIR);
     fs::create_dir_all(&root).map_err(|e| format!("mkdir {}: {e}", root.display()))?;
-    let dest = root.join(mod_id);
-    let staging = root.join(format!(".{mod_id}.pyre-new"));
+    let dest = root.join(format!("{mod_id}.hmod"));
+    let staging = root.join(format!(".{mod_id}.hmod.pyre-new"));
     if staging.exists() {
-        let _ = fs::remove_dir_all(&staging);
+        let _ = fs::remove_file(&staging);
     }
-    copy_dir(carry_dir, &staging)?;
+    fs::copy(archive, &staging)
+        .map_err(|e| format!("stage {}: {e}", staging.display()))?;
     if dest.exists() {
-        fs::remove_dir_all(&dest).map_err(|e| format!("replace {}: {e}", dest.display()))?;
+        fs::remove_file(&dest).map_err(|e| format!("replace {}: {e}", dest.display()))?;
     }
     if let Err(e) = fs::rename(&staging, &dest) {
-        let _ = fs::remove_dir_all(&staging);
+        let _ = fs::remove_file(&staging);
         return Err(format!("rename {}: {e}", dest.display()));
+    }
+    let legacy = root.join(mod_id);
+    if legacy.is_dir() {
+        let _ = fs::remove_dir_all(&legacy);
     }
     set_mod_enabled(home, mod_id, true)?;
     Ok(dest)
 }
 
+#[allow(dead_code)]
 pub fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
     fs::create_dir_all(to).map_err(|e| format!("mkdir {}: {e}", to.display()))?;
     for e in fs::read_dir(from)
@@ -1045,5 +1420,118 @@ mod tests {
         assert_eq!(alt.kind, "native-mod");
         assert_eq!(alt.version, "1.0.0");
         assert!(alt.note.contains("native mod"));
+    }
+
+    fn write_hmod(path: &Path, entries: &[(&str, &[u8], Option<u32>)]) {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        for (name, bytes, mode) in entries {
+            let opts = match mode {
+                Some(m) => zip::write::SimpleFileOptions::default().unix_permissions(*m),
+                None => zip::write::SimpleFileOptions::default(),
+            };
+            zip.start_file(*name, opts).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    const HMOD_TOML: &[u8] = b"id = \"ruby\"\nname = \"Ruby\"\nversion = \"1.0.0\"\napi = \"0.2\"\nside = \"both\"\ncapabilities = [\"registries\"]\n";
+
+    #[test]
+    fn install_hmod_stages_replaces_and_enables() {
+        let dir = std::env::temp_dir().join(format!("pyre-hmod-install-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let home = dir.join("home");
+        let archive = dir.join("ruby.hmod");
+        write_hmod(
+            &archive,
+            &[
+                ("horizon-mod.toml", HMOD_TOML, Some(0o644)),
+                ("assets/ruby/lang/en_us.json", b"{}", Some(0o644)),
+                ("data/minecraft/tags/block/logs.json", b"{}", Some(0o644)),
+                ("assets/minecraft/atlases/blocks.json", b"{}", Some(0o644)),
+                ("assets/minecraft/items/stick.json", b"{}", Some(0o644)),
+                ("data/horizon/tags/block/golem_heads.json", b"{}", Some(0o644)),
+                ("data/horizon/tags/block/villager_secondary_poi/farmer.json", b"{}", Some(0o644)),
+            ],
+        );
+        // An older carried folder mod of the same id is removed by the install.
+        let legacy = home.join(MODS_DIR).join("ruby").join("assets");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("old.txt"), b"old").unwrap();
+        let dest = install_hmod(&home, &archive, "ruby").unwrap();
+        assert_eq!(dest, home.join(MODS_DIR).join("ruby.hmod"));
+        assert!(dest.is_file());
+        assert!(!home.join(MODS_DIR).join("ruby").exists());
+        assert!(is_mod_enabled(&home, "ruby"));
+        // Reinstalling replaces the archive cleanly.
+        let next = dir.join("ruby2.hmod");
+        write_hmod(
+            &next,
+            &[
+                ("horizon-mod.toml", HMOD_TOML, Some(0o644)),
+                ("assets/ruby/lang/en_us.json", b"{\"a\":1}", Some(0o644)),
+            ],
+        );
+        install_hmod(&home, &next, "ruby").unwrap();
+        let installed = fs::read(&dest).unwrap();
+        assert_eq!(installed, fs::read(&next).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_hmod_rejects_bad_packages() {
+        let dir = std::env::temp_dir().join(format!("pyre-hmod-reject-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let home = dir.join("home");
+        let bad = |name: &str, entries: &[(&str, &[u8], Option<u32>)]| {
+            let path = dir.join(format!("{name}.hmod"));
+            write_hmod(&path, entries);
+            install_hmod(&home, &path, "ruby").unwrap_err()
+        };
+        let wrong_id = bad(
+            "id",
+            &[("horizon-mod.toml", b"id = \"other\"\napi = \"0.2\"\ncapabilities = [\"registries\"]\n", Some(0o644))],
+        );
+        assert!(wrong_id.contains("does not match"), "{wrong_id}");
+        let bad_api = bad(
+            "api",
+            &[("horizon-mod.toml", b"id = \"ruby\"\napi = \"0.1\"\ncapabilities = [\"registries\"]\n", Some(0o644))],
+        );
+        assert!(bad_api.contains("0.2"), "{bad_api}");
+        let executable = bad(
+            "exe",
+            &[("horizon-mod.toml", HMOD_TOML, Some(0o644)), ("assets/ruby/run.sh", b"#!/bin/sh\n", Some(0o644))],
+        );
+        assert!(executable.contains("executable"), "{executable}");
+        let dup_case = bad(
+            "dup",
+            &[
+                ("horizon-mod.toml", HMOD_TOML, Some(0o644)),
+                ("assets/ruby/a.json", b"{}", Some(0o644)),
+                ("assets/ruby/A.json", b"{}", Some(0o644)),
+            ],
+        );
+        assert!(dup_case.contains("duplicate"), "{dup_case}");
+        let wrong_ns = bad(
+            "ns",
+            &[("horizon-mod.toml", HMOD_TOML, Some(0o644)), ("assets/other/a.json", b"{}", Some(0o644))],
+        );
+        assert!(wrong_ns.contains("outside"), "{wrong_ns}");
+        let traversal = bad(
+            "trav",
+            &[("horizon-mod.toml", HMOD_TOML, Some(0o644)), ("assets/ruby/../evil.json", b"{}", Some(0o644))],
+        );
+        assert!(traversal.contains(".."), "{traversal}");
+        let device = bad(
+            "dev",
+            &[("horizon-mod.toml", HMOD_TOML, Some(0o644)), ("assets/ruby/con.json", b"{}", Some(0o644))],
+        );
+        assert!(device.contains("device"), "{device}");
+        assert!(install_hmod(&home, &dir.join("id.hmod"), "Bad-Id").is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

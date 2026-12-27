@@ -1244,7 +1244,7 @@ impl PyreApp {
         let card_bg = self.card_bg();
         let stroke = self.stroke();
         let (badge_col, badge_label) = match (&outcome.report, &outcome.error) {
-            (Some(r), _) if r.installed => (ok, "PORTED TO HORIZON"),
+            (Some(r), _) if r.installed => (ok, "INSTALLED HORIZON .HMOD"),
             (_, Some(_)) => (err, "PORT FAILED"),
             (Some(_), _) => (warn, "NOT INSTALLED — DOESN'T RUN ON HORIZON"),
             _ => (warn, "PORT RESULT"),
@@ -1325,7 +1325,7 @@ impl PyreApp {
                         ui.add_space(2.0);
                         ui.label(
                             RichText::new(format!(
-                                "Installed into Horizon home: {}",
+                                "Installed .hmod: {}",
                                 r.install_rel
                             ))
                             .font(FontId::monospace(11.5))
@@ -1335,7 +1335,7 @@ impl PyreApp {
                     if !r.ports.is_empty() {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format!("Carried: {}", r.ports.join(" · ")))
+                                RichText::new(format!("In the .hmod: {}", r.ports.join(" · ")))
                                     .size(12.0)
                                     .color(dim),
                             )
@@ -1345,7 +1345,7 @@ impl PyreApp {
                     if !r.skipped.is_empty() {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format!("Not carried: {}", r.skipped.join(" · ")))
+                                RichText::new(format!("Left out: {}", r.skipped.join(" · ")))
                                     .size(12.0)
                                     .color(dim),
                             )

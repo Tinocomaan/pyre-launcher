@@ -137,6 +137,290 @@ fn has_flag(flags: &[String], name: &str) -> bool {
     flags.iter().any(|f| f == name)
 }
 
+// ---------------------------------------------------------------------------
+// Per-build boot cache
+// ---------------------------------------------------------------------------
+
+/// Saved under `<build>/.pyre-boot.json`: what the build's executables accept and proof
+/// that its prepared resources passed `horizon-prepare --check`, so a warm boot does not
+/// re-read the 200 MB client binary or spawn the preparer and Launch API probes again.
+const BOOT_CACHE: &str = ".pyre-boot.json";
+const BOOT_CACHE_VERSION: u32 = 1;
+const BUILT_IN_PACKS: [&str; 2] = [
+    "prepared/assets/minecraft/resourcepacks/programmer_art.zip",
+    "prepared/assets/minecraft/resourcepacks/high_contrast.zip",
+];
+const PANORAMA_DIR: &str = "prepared/assets/minecraft/textures/gui/title/background";
+
+/// Identity of an executable or file: size and modification time in nanoseconds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ExeId {
+    len: u64,
+    mtime_ns: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ToolCache {
+    exe: ExeId,
+    flags: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct LaunchCache {
+    exe: ExeId,
+    options: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct FileSig {
+    path: String,
+    present: bool,
+    len: u64,
+    mtime_ns: u64,
+}
+
+/// Positive `horizon-prepare --check` result, tied to the inputs that could invalidate it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PreparedProof {
+    preparer: ExeId,
+    lock_sha1: String,
+    sentinels: Vec<FileSig>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BootCache {
+    version: u32,
+    #[serde(default)]
+    preparer_flags: Option<ToolCache>,
+    #[serde(default)]
+    client_flags: Option<ToolCache>,
+    #[serde(default)]
+    launch_options: Option<LaunchCache>,
+    #[serde(default)]
+    prepared: Option<PreparedProof>,
+}
+
+impl Default for BootCache {
+    fn default() -> Self {
+        Self {
+            version: BOOT_CACHE_VERSION,
+            preparer_flags: None,
+            client_flags: None,
+            launch_options: None,
+            prepared: None,
+        }
+    }
+}
+
+fn mtime_ns(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+fn file_identity(path: &Path) -> Option<ExeId> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some(ExeId {
+        len: meta.len(),
+        mtime_ns: mtime_ns(&meta),
+    })
+}
+
+fn file_sig(build: &Build, rel: &str) -> FileSig {
+    match fs::metadata(build.dir.join(rel)) {
+        Ok(meta) if meta.is_file() => FileSig {
+            path: rel.to_string(),
+            present: true,
+            len: meta.len(),
+            mtime_ns: mtime_ns(&meta),
+        },
+        _ => FileSig {
+            path: rel.to_string(),
+            present: false,
+            len: 0,
+            mtime_ns: 0,
+        },
+    }
+}
+
+fn load_boot_cache(build: &Build) -> Option<BootCache> {
+    let bytes = fs::read(build.dir.join(BOOT_CACHE)).ok()?;
+    let cache: BootCache = serde_json::from_slice(&bytes).ok()?;
+    (cache.version == BOOT_CACHE_VERSION).then_some(cache)
+}
+
+fn write_boot_cache(build: &Build, cache: &BootCache) {
+    let Ok(bytes) = serde_json::to_vec(cache) else {
+        return;
+    };
+    let path = build.dir.join(BOOT_CACHE);
+    let tmp = build
+        .dir
+        .join(format!("{BOOT_CACHE}.{}.tmp", std::process::id()));
+    if fs::write(&tmp, &bytes).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return;
+    }
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+    if fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+fn update_boot_cache(build: &Build, change: impl FnOnce(&mut BootCache)) {
+    let mut cache = load_boot_cache(build).unwrap_or_default();
+    change(&mut cache);
+    write_boot_cache(build, &cache);
+}
+
+fn cached_exe_flags(build: &Build, path: &Path, wanted: &[&str], client: bool) -> Vec<String> {
+    let Some(exe) = file_identity(path) else {
+        return Vec::new();
+    };
+    if let Some(cache) = load_boot_cache(build) {
+        let hit = if client {
+            &cache.client_flags
+        } else {
+            &cache.preparer_flags
+        };
+        if let Some(tool) = hit {
+            if tool.exe == exe {
+                return tool.flags.clone();
+            }
+        }
+    }
+    let flags = exe_flags(path, wanted);
+    let entry = ToolCache {
+        exe,
+        flags: flags.clone(),
+    };
+    update_boot_cache(build, |cache| {
+        if client {
+            cache.client_flags = Some(entry);
+        } else {
+            cache.preparer_flags = Some(entry);
+        }
+    });
+    flags
+}
+
+fn preparer_flags(build: &Build) -> Vec<String> {
+    cached_exe_flags(build, &build.preparer(), PREPARER_FLAGS, false)
+}
+
+fn client_flags(build: &Build) -> Vec<String> {
+    cached_exe_flags(build, &build.client(), CLIENT_FLAGS, true)
+}
+
+fn sentinel_paths() -> Vec<String> {
+    let mut paths = vec![
+        "prepared/horizon-resources.json".to_string(),
+        "prepared/horizon-prepare.json".to_string(),
+    ];
+    paths.extend(BUILT_IN_PACKS.iter().map(|p| (*p).to_string()));
+    for face in 0..6 {
+        paths.push(format!("{PANORAMA_DIR}/panorama_{face}.png"));
+    }
+    paths.extend([
+        format!("{PANORAMA_DIR}/panorama_overlay.png"),
+        "prepared/assets/minecraft/font/unifont.zip".to_string(),
+        "prepared/assets/pack.mcmeta".to_string(),
+        "prepared/assets/minecraft/sounds.json".to_string(),
+    ]);
+    paths
+}
+
+fn sentinel_sigs(build: &Build) -> Vec<FileSig> {
+    sentinel_paths()
+        .into_iter()
+        .map(|rel| file_sig(build, &rel))
+        .collect()
+}
+
+fn hex_sha1(bytes: &[u8]) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+fn lock_sha1(build: &Build) -> Option<String> {
+    let bytes = fs::read(build.dir.join("research-lock.json")).ok()?;
+    Some(hex_sha1(&bytes))
+}
+
+/// The same panorama condition `horizon-prepare --check` applies: six non-placeholder,
+/// equally sized square PNG faces and an overlay.
+fn panorama_ok(prepared: &Path) -> bool {
+    let background = prepared.join("assets/minecraft/textures/gui/title/background");
+    let mut expected: Option<u32> = None;
+    for face in 0..6 {
+        let Ok(mut file) = fs::File::open(background.join(format!("panorama_{face}.png"))) else {
+            return false;
+        };
+        let mut png = [0u8; 24];
+        if file.read_exact(&mut png).is_err() {
+            return false;
+        }
+        if png[..16] != b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR"[..] {
+            return false;
+        }
+        let width = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+        let height = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+        if width <= 1 || width != height || expected.is_some_and(|size| size != width) {
+            return false;
+        }
+        expected = Some(width);
+    }
+    background.join("panorama_overlay.png").is_file()
+}
+
+fn proof_current(build: &Build, proof: &PreparedProof) -> bool {
+    let Some(preparer) = file_identity(&build.preparer()) else {
+        return false;
+    };
+    if proof.preparer != preparer {
+        return false;
+    }
+    if lock_sha1(build).as_deref() != Some(proof.lock_sha1.as_str()) {
+        return false;
+    }
+    if sentinel_sigs(build) != proof.sentinels {
+        return false;
+    }
+    panorama_ok(&build.prepared_dir())
+}
+
+fn record_prepared_proof(build: &Build) {
+    let Some(preparer) = file_identity(&build.preparer()) else {
+        return;
+    };
+    let Some(lock_sha1) = lock_sha1(build) else {
+        return;
+    };
+    let proof = PreparedProof {
+        preparer,
+        lock_sha1,
+        sentinels: sentinel_sigs(build),
+    };
+    update_boot_cache(build, |cache| cache.prepared = Some(proof));
+}
+
+fn clear_prepared_proof(build: &Build) {
+    let Some(mut cache) = load_boot_cache(build) else {
+        return;
+    };
+    if cache.prepared.take().is_some() {
+        write_boot_cache(build, &cache);
+    }
+}
+
 /// Where older Horizon builds keep their prepared resources
 /// (`<build>/.local/horizon-client/<minecraft version>`).
 fn legacy_resources_dir(build: &Build) -> Result<PathBuf, String> {
@@ -1456,12 +1740,16 @@ fn fetch_all(
 /// `horizon-prepare --check`; older ones have no such option and are recognised by the
 /// resource manifest their prepare step writes.
 pub fn is_prepared(build: &Build) -> bool {
-    let flags = exe_flags(&build.preparer(), PREPARER_FLAGS);
+    let flags = preparer_flags(build);
     if !has_flag(&flags, "--check") {
         return legacy_resources_dir(build)
             .map(|dir| dir.join("horizon-resources.json").is_file())
             .unwrap_or(false);
     }
+    is_prepared_with(build, run_prepare_check)
+}
+
+fn run_prepare_check(build: &Build) -> bool {
     let mut cmd = Command::new(build.preparer());
     // The preparer keeps its scratch files in `.local/` beside itself.
     cmd.current_dir(&build.dir);
@@ -1475,6 +1763,21 @@ pub fn is_prepared(build: &Build) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+fn is_prepared_with(build: &Build, check: impl FnOnce(&Build) -> bool) -> bool {
+    if let Some(proof) = load_boot_cache(build).and_then(|cache| cache.prepared) {
+        if proof_current(build, &proof) {
+            return true;
+        }
+    }
+    let ready = check(build);
+    if ready {
+        record_prepared_proof(build);
+    } else {
+        clear_prepared_proof(build);
+    }
+    ready
 }
 
 fn missing_game_message(pins: &Pins) -> String {
@@ -1605,7 +1908,7 @@ fn run_prepare(
     hi: f32,
 ) -> Result<(), String> {
     ctx.status("Preparing Horizon's game files. This takes a minute or two.");
-    let flags = exe_flags(&build.preparer(), PREPARER_FLAGS);
+    let flags = preparer_flags(build);
     let supports = |name: &str| has_flag(&flags, name);
     let mut cmd = Command::new(build.preparer());
     cmd.current_dir(&build.dir);
@@ -1692,6 +1995,13 @@ fn run_prepare(
         .map_err(|e| format!("Horizon's preparer could not be waited on: {e}"))?;
     let _ = reader.join();
     if status.success() {
+        if supports("--check") {
+            if run_prepare_check(build) {
+                record_prepared_proof(build);
+            } else {
+                clear_prepared_proof(build);
+            }
+        }
         return Ok(());
     }
     let detail = error
@@ -1729,6 +2039,35 @@ fn launch_options(build: &Build) -> Result<Vec<String>, String> {
         .iter()
         .filter_map(|o| o["name"].as_str().map(str::to_string))
         .collect())
+}
+
+fn cached_launch_options(build: &Build) -> Result<Vec<String>, String> {
+    cached_launch_options_with(build, launch_options)
+}
+
+fn cached_launch_options_with(
+    build: &Build,
+    probe: impl FnOnce(&Build) -> Result<Vec<String>, String>,
+) -> Result<Vec<String>, String> {
+    let exe = file_identity(&build.client());
+    if let Some(exe) = &exe {
+        if let Some(cache) = load_boot_cache(build) {
+            if let Some(saved) = cache.launch_options {
+                if saved.exe == *exe {
+                    return Ok(saved.options);
+                }
+            }
+        }
+    }
+    let options = probe(build)?;
+    if let Some(exe) = exe {
+        let entry = LaunchCache {
+            exe,
+            options: options.clone(),
+        };
+        update_boot_cache(build, |cache| cache.launch_options = Some(entry));
+    }
+    Ok(options)
 }
 
 /// The arguments for a start, from the options the build takes.
@@ -1856,9 +2195,9 @@ pub fn launch(
     size: Option<(u32, u32)>,
 ) -> Result<Child, String> {
     fs::create_dir_all(home).map_err(|e| format!("create {}: {e}", home.display()))?;
-    let flags = exe_flags(&build.client(), CLIENT_FLAGS);
+    let flags = client_flags(build);
     if has_flag(&flags, "--launch-api") {
-        let options = launch_options(build)?;
+        let options = cached_launch_options(build)?;
         let online = session.is_some();
         let args = launch_args(&options, &build.prepared_dir(), home, online, fullscreen)?;
         let mut cmd = Command::new(build.client());
@@ -2391,6 +2730,184 @@ mod tests {
         assert!(game_files_complete(&dir, &pins));
         fs::write(&object, b"ab").unwrap();
         assert!(!game_files_complete(&dir, &pins));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn boot_test_build(name: &str) -> (Build, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "pyre-horizon-boot-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let build = Build {
+            version: "nightly-test".into(),
+            dir: root.join("build"),
+        };
+        fs::create_dir_all(&build.dir).unwrap();
+        fs::write(
+            build.dir.join("research-lock.json"),
+            json!({"minecraft": {
+                "version": "26.3", "manifest_sha1": "a", "accepted_manifest_sha1": [],
+                "accepted_asset_index_sha1": [], "client_sha1": "c", "server_sha1": "s",
+                "java_major": 25
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        (build, root)
+    }
+
+    fn test_png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend(width.to_be_bytes());
+        png.extend(height.to_be_bytes());
+        png
+    }
+
+    fn write_sentinels(build: &Build) {
+        let write = |rel: &str, bytes: &[u8]| {
+            let path = build.dir.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        };
+        write(
+            "prepared/horizon-resources.json",
+            br#"{"schema":7,"minecraft":"26.3"}"#,
+        );
+        write("prepared/horizon-prepare.json", br#"{"output_version":6}"#);
+        write(
+            "prepared/assets/minecraft/resourcepacks/programmer_art.zip",
+            b"zip",
+        );
+        write(
+            "prepared/assets/minecraft/resourcepacks/high_contrast.zip",
+            b"zip",
+        );
+        for face in 0..6 {
+            write(
+                &format!("{PANORAMA_DIR}/panorama_{face}.png"),
+                &test_png_header(64, 64),
+            );
+        }
+        write(&format!("{PANORAMA_DIR}/panorama_overlay.png"), b"overlay");
+        write("prepared/assets/minecraft/font/unifont.zip", b"zip");
+        write("prepared/assets/pack.mcmeta", b"{}");
+        write("prepared/assets/minecraft/sounds.json", b"{}");
+    }
+
+    #[test]
+    fn boot_cache_caches_flags_and_launch_options_by_exe_identity() {
+        let (build, root) = boot_test_build("flags");
+        let prep = build.preparer();
+        fs::write(&prep, b"junk--check PATH--prepare PATH").unwrap();
+        let first = cached_exe_flags(&build, &prep, PREPARER_FLAGS, false);
+        assert_eq!(first, ["--prepare", "--check"]);
+        // A pure cache hit keeps the file byte-for-byte untouched.
+        let cache_path = build.dir.join(BOOT_CACHE);
+        let pretty = serde_json::to_vec_pretty(&load_boot_cache(&build).unwrap()).unwrap();
+        fs::write(&cache_path, &pretty).unwrap();
+        assert_eq!(cached_exe_flags(&build, &prep, PREPARER_FLAGS, false), first);
+        assert_eq!(fs::read(&cache_path).unwrap(), pretty);
+        // A different executable invalidates the cached flags.
+        fs::write(&prep, b"junk--check PATH--prepare PATH--output PATH").unwrap();
+        let second = cached_exe_flags(&build, &prep, PREPARER_FLAGS, false);
+        assert_eq!(second, ["--prepare", "--check", "--output"]);
+
+        let client = build.client();
+        fs::write(&client, b"junk--launch-api PATH").unwrap();
+        let options = vec!["--resources".to_string(), "--game-dir".to_string()];
+        let calls = std::cell::Cell::new(0);
+        let run = |build: &Build| {
+            cached_launch_options_with(build, |_| {
+                calls.set(calls.get() + 1);
+                Ok(options.clone())
+            })
+        };
+        assert_eq!(run(&build).unwrap(), options);
+        assert_eq!(run(&build).unwrap(), options);
+        assert_eq!(calls.get(), 1);
+        // A corrupt cache is ignored and repaired.
+        fs::write(&cache_path, b"{ not json").unwrap();
+        assert_eq!(run(&build).unwrap(), options);
+        assert_eq!(calls.get(), 2);
+        assert!(load_boot_cache(&build).is_some());
+        // Failed probes are not cached.
+        fs::write(&client, b"junk--launch-api PATH changed").unwrap();
+        assert!(cached_launch_options_with(&build, |_| Err("no api".into())).is_err());
+        assert_eq!(run(&build).unwrap(), options);
+        assert_eq!(calls.get(), 3);
+        let leftovers: Vec<_> = fs::read_dir(&build.dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepared_proof_skips_check_until_an_input_changes() {
+        let (build, root) = boot_test_build("proof");
+        fs::write(build.preparer(), b"junk--check PATH--prepare PATH").unwrap();
+        write_sentinels(&build);
+        let checks = std::cell::Cell::new(0);
+        let check = |b: &Build| -> bool {
+            checks.set(checks.get() + 1);
+            panorama_ok(&b.prepared_dir()) && sentinel_sigs(b).iter().all(|s| s.present)
+        };
+        let cache_path = build.dir.join(BOOT_CACHE);
+
+        assert!(is_prepared_with(&build, &check));
+        assert_eq!(checks.get(), 1);
+        // Pure cache hit: no check and no rewrite of the cache file.
+        let pretty = serde_json::to_vec_pretty(&load_boot_cache(&build).unwrap()).unwrap();
+        fs::write(&cache_path, &pretty).unwrap();
+        assert!(is_prepared_with(&build, &check));
+        assert_eq!(checks.get(), 1);
+        assert_eq!(fs::read(&cache_path).unwrap(), pretty);
+
+        // A changed research-lock.json invalidates the proof.
+        fs::write(build.dir.join("research-lock.json"), b"{\"minecraft\":{}}").unwrap();
+        assert!(is_prepared_with(&build, &check));
+        assert_eq!(checks.get(), 2);
+
+        // A missing sentinel fails the check and clears the proof.
+        fs::remove_file(build.dir.join("prepared/assets/minecraft/sounds.json")).unwrap();
+        assert!(!is_prepared_with(&build, &check));
+        assert_eq!(checks.get(), 3);
+        assert!(load_boot_cache(&build).unwrap().prepared.is_none());
+        assert!(!is_prepared_with(&build, &check));
+        assert_eq!(checks.get(), 4);
+        write_sentinels(&build);
+        assert!(is_prepared_with(&build, &check));
+        assert_eq!(checks.get(), 5);
+
+        // A corrupt panorama face fails the check and clears the proof.
+        let face = build.dir.join(PANORAMA_DIR).join("panorama_3.png");
+        fs::write(&face, test_png_header(1, 1)).unwrap();
+        assert!(!panorama_ok(&build.prepared_dir()));
+        assert!(!is_prepared_with(&build, &check));
+        assert_eq!(checks.get(), 6);
+        assert!(load_boot_cache(&build).unwrap().prepared.is_none());
+        fs::write(&face, test_png_header(64, 64)).unwrap();
+        assert!(panorama_ok(&build.prepared_dir()));
+        assert!(is_prepared_with(&build, &check));
+        assert_eq!(checks.get(), 7);
+
+        // A different preparer invalidates the proof even with the same resources.
+        fs::write(
+            build.preparer(),
+            b"junk--check PATH--prepare PATH--output PATH--root PATH",
+        )
+        .unwrap();
+        assert!(is_prepared_with(&build, &check));
+        assert_eq!(checks.get(), 8);
+        let leftovers: Vec<_> = fs::read_dir(&build.dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 }

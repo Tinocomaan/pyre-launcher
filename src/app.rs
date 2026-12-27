@@ -1375,7 +1375,18 @@ impl PyreApp {
                     }
                 };
                 log(format!("Downloaded {file_name}. Reading its assets and data for Horizon..."));
-                let mut report = match porter::port_jar(&jar_path, &work_dir, &file_name) {
+                let origin = (source == "Modrinth"
+                    && !project.is_empty()
+                    && project
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+                .then(|| format!("https://modrinth.com/mod/{project}"));
+                let mut report = match porter::port_jar_with_origin(
+                    &jar_path,
+                    &work_dir,
+                    &file_name,
+                    origin.as_deref(),
+                ) {
                     Ok(r) => r,
                     Err(e) => {
                         rep.send(Ev::PortDone(Box::new(PortOutcome {
@@ -1387,10 +1398,10 @@ impl PyreApp {
                         return Err(e);
                     }
                 };
+                log(format!("Built {} for Horizon.", report.archive.display()));
                 let msg;
                 if report.verdict != porter::Verdict::No {
-                    let carry = work_dir.join("carry");
-                    match horizon_store::install_carried(&home, &carry, &report.mod_id) {
+                    match horizon_store::install_hmod(&home, &report.archive, &report.mod_id) {
                         Ok(dest) => {
                             report.installed = true;
                             report.install_rel = dest
